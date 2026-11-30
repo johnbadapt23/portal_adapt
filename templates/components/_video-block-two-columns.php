@@ -20,6 +20,8 @@ $video_variant = $video_variant ?? 'two';
                             <span class="videoLink">
                                 <?php if( get_sub_field('vimeo_code_popup')){ ?>
                                     <a href="https://vimeo.com/<?php echo esc_attr( get_sub_field('vimeo_code_popup') ); ?>" class="image popup-vimeo">
+                                <?php } elseif( get_sub_field('vimeo_code') ){ ?>
+                                    <a href="https://vimeo.com/<?php echo esc_attr( get_sub_field('vimeo_code') ); ?>" class="image popup-vimeo">
                                 <?php } else { ?>
                                     <a href="#" class="playBtnGrid">
                                 <?php } ?>
@@ -47,20 +49,4 @@ $video_variant = $video_variant ?? 'two';
             <?php // no rows found ?>
         <?php endif; ?>
     </div>
-    <?php if ( have_rows( 'video_columns' ) ) : ?>
-        <?php $counter = 0; ?>
-            <?php while ( have_rows( 'video_columns' ) ) : the_row(); ?>
-                <div class="videoPlayerContainerGrid">
-                    <span class="closeVideo"><img src="<?php echo esc_url( get_template_directory_uri() ); ?>/assets/images/close-grey.svg" width="25" height="25" loading="lazy" decoding="async" alt="Close" /></span>
-                    <div class="videoWrapper">
-                        <video width="100%" id="popupVideo" controls controlsList="nodownload">
-                            <source type="video/mp4" src="<?php echo esc_url( get_sub_field( 'vimeo_code' ) ); ?>" />
-                        </video>
-                    </div>
-                </div>
-                <?php $counter++; ?>
-            <?php endwhile; ?>
-    <?php else : ?>
-        <?php // no rows found ?>
-    <?php endif; ?>
 </section>

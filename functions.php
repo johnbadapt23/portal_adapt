@@ -4184,3 +4184,33 @@ function adapt_can_view_market_narratives(): bool {
 
     return false;
 }
+
+/**
+ * Stop WordPress from silently "best guessing" a redirect for an old or
+ * retired item address.
+ *
+ * Portal audit 2026-11-27 (Site-wide issues S-01 / S-02 / S-12): most of
+ * the portal's 602 broken portal links trace back to one root cause --
+ * WordPress's own wp_old_slug_redirect() / redirect_canonical() behaviour
+ * (identifiable by the response header `x-redirect-by: WordPress`). When a
+ * visitor hits a pre-migration URL that no longer matches any post slug,
+ * WordPress tries to guess the post the visitor meant and 301s to it. On
+ * this portal that guess is wrong often enough to chain through two to
+ * four other stale addresses before landing on an unrelated item -- 323 of
+ * the audited links end on one unrelated "How Urgent Is Sustainability for
+ * Australian Organisations" item (whose own address now 404s), and 53 end
+ * on a stock image -- rather than the visitor simply getting a clean 404.
+ *
+ * Disabling the guess here makes a dead old link 404 immediately and
+ * honestly instead of silently redirecting a visitor to the wrong page.
+ * This does not by itself fix the 602 broken-link rows: the correct old
+ * to new address for each one still needs to be worked out and added as
+ * an explicit redirect (a job for a redirects plugin or hosting-level
+ * rule, since mapping each old address to the right current item is
+ * editorial/content work, not something safe to infer from code). This
+ * change only removes the actively misleading guess-and-redirect
+ * behaviour the audit flagged as the fix-this-first root cause.
+ *
+ * @see https://developer.wordpress.org/reference/hooks/do_redirect_guess_404_permalink/
+ */
+add_filter( 'do_redirect_guess_404_permalink', '__return_false' );
