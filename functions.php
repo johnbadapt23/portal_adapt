@@ -1906,8 +1906,29 @@ function get_allowed_subscriptions_for_user($membershipType = null) {
 // first, anonymous, logged-out page load - it never applies to AJAX
 // requests (every filter click, for every visitor) or to a logged-in
 // member's first load, which is most real traffic on a membership site.
+/**
+ * Shared cache-busting version counter for adapt_get_visible_terms() and
+ * adapt_cached_post_pool()'s transient caches below. Bumping this via a
+ * plain update_option() call is what actually invalidates those caches on
+ * every post/term change - see adapt_invalidate_visible_terms_cache() and
+ * adapt_invalidate_pool_cache() for why this is more reliable under a
+ * persistent object cache (e.g. Redis) than wp_cache_flush_group() alone:
+ * update_option() always writes through the object cache immediately,
+ * regardless of whether the active object-cache backend supports group
+ * flushing, so it doesn't depend on wp_cache_flush_group() existing or
+ * working correctly. Any cache key embedding a now-stale version number is
+ * simply never looked up again; it just ages out on its own short TTL.
+ */
+function adapt_cache_bust_version() {
+    return (int) get_option( 'adapt_cache_bust_version', 1 );
+}
+
+function adapt_bump_cache_bust_version() {
+    update_option( 'adapt_cache_bust_version', adapt_cache_bust_version() + 1, true );
+}
+
 function adapt_get_visible_terms( $args, $taxonomies, $membershipType ) {
-    $cache_key = 'adapt_visterms_' . md5( wp_json_encode( [ $args, $taxonomies, $membershipType ] ) );
+    $cache_key = 'adapt_visterms_' . md5( wp_json_encode( [ $args, $taxonomies, $membershipType, adapt_cache_bust_version() ] ) );
     $cached    = get_transient( $cache_key );
     if ( false !== $cached ) {
         return $cached;
@@ -1970,6 +1991,17 @@ function adapt_get_visible_terms( $args, $taxonomies, $membershipType ) {
  * tier and there's no single predictable key to delete_transient() directly.
  */
 function adapt_invalidate_visible_terms_cache() {
+    // Primary invalidation: bump the shared cache-bust version so every
+    // adapt_visterms_* key that embeds the old version number is orphaned
+    // immediately. update_option() always writes through the object cache
+    // on save regardless of backend, so - unlike the group-flush below -
+    // this doesn't depend on the active object-cache plugin supporting
+    // wp_cache_flush_group(). Orphaned entries are harmless; they just
+    // expire on their own 5-minute TTL.
+    adapt_bump_cache_bust_version();
+
+    // Defense-in-depth: keep the old mechanisms too, in case anything
+    // elsewhere still reads a pre-bump key within the same request.
     // When a persistent object cache is active, set_transient()/get_transient()
     // store values directly in the 'transient' cache group (e.g. Redis) instead
     // of wp_options, so the LIKE-sweep below never finds anything to delete in
@@ -2667,7 +2699,7 @@ add_action('mepr-event-transaction-completed', function() {
  * is cached.
  */
 function adapt_cached_post_pool( $args, $ttl = 10 * MINUTE_IN_SECONDS ) {
-    $cache_key = 'adapt_pool_' . md5( wp_json_encode( $args ) );
+    $cache_key = 'adapt_pool_' . md5( wp_json_encode( [ $args, adapt_cache_bust_version() ] ) );
 
     $pool = get_transient( $cache_key );
     if ( false !== $pool ) {
@@ -2687,6 +2719,12 @@ function adapt_cached_post_pool( $args, $ttl = 10 * MINUTE_IN_SECONDS ) {
  * to delete_transient() directly.
  */
 function adapt_invalidate_pool_cache() {
+    // Primary invalidation: see adapt_invalidate_visible_terms_cache() above
+    // - bumping the shared cache-bust version orphans every adapt_pool_*
+    // key immediately, with no dependency on wp_cache_flush_group() support.
+    adapt_bump_cache_bust_version();
+
+    // Defense-in-depth, same mechanisms as before.
     // See adapt_invalidate_visible_terms_cache() above for why this flush is
     // needed: set_transient() stores in the 'transient' object-cache group
     // when a persistent cache is active, bypassing wp_options entirely.
@@ -4184,3 +4222,33 @@ function adapt_can_view_market_narratives(): bool {
 
     return false;
 }
+
+/**
+ * Stop WordPress from silently "best guessing" a redirect for an old or
+ * retired item address.
+ *
+ * Portal audit 2026-11-27 (Site-wide issues S-01 / S-02 / S-12): most of
+ * the portal's 602 broken portal links trace back to one root cause --
+ * WordPress's own wp_old_slug_redirect() / redirect_canonical() behaviour
+ * (identifiable by the response header `x-redirect-by: WordPress`). When a
+ * visitor hits a pre-migration URL that no longer matches any post slug,
+ * WordPress tries to guess the post the visitor meant and 301s to it. On
+ * this portal that guess is wrong often enough to chain through two to
+ * four other stale addresses before landing on an unrelated item -- 323 of
+ * the audited links end on one unrelated "How Urgent Is Sustainability for
+ * Australian Organisations" item (whose own address now 404s), and 53 end
+ * on a stock image -- rather than the visitor simply getting a clean 404.
+ *
+ * Disabling the guess here makes a dead old link 404 immediately and
+ * honestly instead of silently redirecting a visitor to the wrong page.
+ * This does not by itself fix the 602 broken-link rows: the correct old
+ * to new address for each one still needs to be worked out and added as
+ * an explicit redirect (a job for a redirects plugin or hosting-level
+ * rule, since mapping each old address to the right current item is
+ * editorial/content work, not something safe to infer from code). This
+ * change only removes the actively misleading guess-and-redirect
+ * behaviour the audit flagged as the fix-this-first root cause.
+ *
+ * @see https://developer.wordpress.org/reference/hooks/do_redirect_guess_404_permalink/
+ */
+add_filter( 'do_redirect_guess_404_permalink', '__return_false' );

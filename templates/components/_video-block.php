@@ -18,6 +18,8 @@
             <span class="videoLink">
                 <?php if( get_sub_field('vimeo_code_popup')){ ?>
                     <a href="https://vimeo.com/<?php echo esc_attr( get_sub_field('vimeo_code_popup') ); ?>" class="image popup-vimeo">
+                <?php } elseif( get_sub_field('vimeo_code') ){ ?>
+                    <a href="https://vimeo.com/<?php echo esc_attr( get_sub_field('vimeo_code') ); ?>" class="image popup-vimeo">
                 <?php } else { ?>
                     <a href="#" class="playBtnVideoBlock">
                 <?php } ?>                
@@ -30,14 +32,6 @@
                     </span>
                 </a>
             </span>
-        </div>
-    </div>
-    <div class="videoPlayerContainer videoBlock">
-        <span class="closeVideo"><img src="<?php echo esc_url( get_template_directory_uri() ); ?>/assets/images/close-grey.svg" width="25" height="25" loading="lazy" decoding="async" alt="Close" /></span>
-        <div class="videoWrapper">
-            <video width="100%" id="popupVideo" controls controlsList="nodownload">
-                <source type="video/mp4" src="<?php echo esc_url( get_sub_field('vimeo_code') ); ?>" />
-            </video>
         </div>
     </div>
 </section>

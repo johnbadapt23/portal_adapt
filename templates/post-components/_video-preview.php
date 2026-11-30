@@ -28,6 +28,8 @@ $post_id = get_the_ID();
             <?php if(current_user_can('memberpress_authorized')) { ?>
                 <?php if( get_field('vimeo_code')){ ?>
                     <a href="https://vimeo.com/<?php echo esc_attr( get_field('vimeo_code') ); ?>" class="image popup-vimeo">
+                <?php } elseif( get_field('featured_video_vimeo_code') ){ ?>
+                    <a href="https://vimeo.com/<?php echo esc_attr( get_field('featured_video_vimeo_code') ); ?>" class="image popup-vimeo">
                 <?php } else { ?>
                     <a href="" class="image postPlayBtn">
                 <?php }?>
@@ -228,12 +230,4 @@ $post_id = get_the_ID();
             </span>
         </div>
     </div>   
-    <div class="videoPlayerContainer print-no">
-        <span class="closeVideo"><img src="<?php echo esc_url( get_template_directory_uri() ); ?>/assets/images/close-grey.svg" width="25" height="25" loading="lazy" decoding="async" alt="Close" /></span>
-        <div class="videoWrapper">
-            <video width="100%" id="popupVideo" controls controlsList="nodownload">
-                <source type="video/mp4" src="<?php echo esc_url( get_field('featured_video_vimeo_code') ); ?>" />
-            </video>
-        </div>
-    </div>
 </section>
