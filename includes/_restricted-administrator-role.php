@@ -143,6 +143,113 @@ function adapt_block_bulk_edit_request() {
 }
 add_action( 'load-edit.php', 'adapt_block_bulk_edit_request' );
 
+/**
+ * Hide and hard-block the remaining admin-only areas from restricted
+ * administrators: Tools, Settings (and every plugin settings screen hung
+ * off options-general.php on this install - Imagify, WP Rocket, Redis
+ * object cache, Duplicate Post, WP Webhooks, Favorites, Post/Taxonomy
+ * Order, Connectors, Akismet, etc. all live there, so hiding the one
+ * top-level menu hides all of them too, not just the core General/
+ * Writing/Reading/Discussion/Media/Permalinks/Privacy screens), Dashboard
+ * > Updates, Login Security, Permalinks Customizer, WP Mail Logging,
+ * WP Mail SMTP, Cron, and Really Simple Security (including its Hardening/
+ * Login Protection/Firewall settings - a restricted admin changing those
+ * could undo or weaken the very restrictions this file sets up).
+ *
+ * Same "is this a real, unrestricted admin" check as the bulk-edit block
+ * above (current_user_can('install_plugins')), for the same reason: it is
+ * already removed from restricted_administrator and kept on administrator.
+ *
+ * Removing the menu item alone only hides the link - WordPress still
+ * serves the page to anyone who already knows (or guesses) the URL and has
+ * whatever capability that page actually checks, which for almost all of
+ * these is manage_options - a capability this role still has for other
+ * reasons (see the ACF capability note above). So every one of these is
+ * also hard-blocked on admin_init by $pagenow / $_GET['page'], the same
+ * way bulk edit is blocked above.
+ */
+function adapt_hide_restricted_admin_menus() {
+	if ( current_user_can( 'install_plugins' ) ) {
+		return;
+	}
+
+	$top_level_slugs_to_remove = [
+		'tools.php',                                            // Tools (Import, Export, Site Health, Cron Events, etc.)
+		'options-general.php',                                  // Settings (and every plugin settings page nested under it)
+		'admin.php?page=WFLS',                                  // Login Security
+		'admin.php?page=permalinks-customizer-posts-settings',  // Permalinks Customizer
+		'admin.php?page=wpml_plugin_log',                       // WP Mail Logging
+		'admin.php?page=wp-mail-smtp-dashboard',                // WP Mail SMTP
+		'tools.php?page=wp-crontrol',                           // Cron (WP Crontrol's own top-level shortcut into Tools)
+		'admin.php?page=really-simple-security',                // Security (Really Simple Security)
+	];
+	foreach ( $top_level_slugs_to_remove as $slug ) {
+		remove_menu_page( $slug );
+	}
+
+	// "Updates" is a submenu of Dashboard, not a top-level menu of its own.
+	remove_submenu_page( 'index.php', 'update-core.php' );
+}
+add_action( 'admin_menu', 'adapt_hide_restricted_admin_menus', 999 );
+
+function adapt_block_restricted_admin_pages() {
+	if ( current_user_can( 'install_plugins' ) ) {
+		return;
+	}
+
+	global $pagenow;
+
+	// Core files behind Tools and Settings - blocking by $pagenow catches
+	// every plugin settings page hung off options-general.php?page=...
+	// too, not just the core General/Writing/Reading/etc. screens.
+	$blocked_pagenow = [
+		'tools.php',
+		'import.php',
+		'export.php',
+		'site-health.php',
+		'export-personal-data.php',
+		'erase-personal-data.php',
+		'update-core.php',
+		'options-general.php',
+		'options-writing.php',
+		'options-reading.php',
+		'options-discussion.php',
+		'options-media.php',
+		'options-permalink.php',
+		'options-privacy.php',
+		'options.php', // the generic Settings API save handler those core pages post to
+	];
+
+	if ( in_array( $pagenow, $blocked_pagenow, true ) ) {
+		wp_die( esc_html__( 'You do not have permission to access this page.', 'adapt' ), 403 );
+	}
+
+	// Everything else here lives on admin.php and is told apart by ?page=,
+	// so it's matched by prefix instead of an exact list, to also catch any
+	// tab/sub-view query strings these add (e.g. wpml_plugin_log&tab=smtp,
+	// or really-simple-security's own in-page routes).
+	$page_param = isset( $_GET['page'] ) ? sanitize_text_field( wp_unslash( $_GET['page'] ) ) : '';
+
+	if ( '' === $page_param ) {
+		return;
+	}
+
+	$blocked_page_prefixes = [
+		'WFLS',                     // Login Security
+		'permalinks-customizer-',   // Permalinks Customizer
+		'wpml_plugin_log',          // WP Mail Logging
+		'wp-mail-smtp',             // WP Mail SMTP
+		'really-simple-security',   // Security (Really Simple Security)
+	];
+
+	foreach ( $blocked_page_prefixes as $prefix ) {
+		if ( 0 === strpos( $page_param, $prefix ) ) {
+			wp_die( esc_html__( 'You do not have permission to access this page.', 'adapt' ), 403 );
+		}
+	}
+}
+add_action( 'admin_init', 'adapt_block_restricted_admin_pages' );
+
 // -----------------------------------------------------------------------
 // One-time role reassignment - NOT yet run. Same pattern as
 // adapt_assign_agent_tester_role_once() / adapt_remove_agent_tester_role_once()
