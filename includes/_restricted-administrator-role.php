@@ -205,7 +205,7 @@ function adapt_move_admins_to_restricted_role_once() {
 
 	update_option( 'adapt_restricted_administrator_role_assigned', 1 );
 }
-// add_action( 'init', 'adapt_move_admins_to_restricted_role_once', 20 );
+add_action( 'init', 'adapt_move_admins_to_restricted_role_once', 20 );
 
 /**
  * Mirror-image rollback, same pattern as the agent_tester pair. Does not
