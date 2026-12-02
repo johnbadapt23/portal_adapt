@@ -4669,8 +4669,17 @@ function adapt_pc_redirects_audit_page() {
 	// table (an enabled row is still intercepted by Permalinks Customizer
 	// itself before WordPress's own 404 handling runs, so the fallback
 	// never gets a turn for those, match or no match). Split on that.
-	$slug_match_disabled = [];
-	$slug_match_enabled  = [];
+	// A match is only a genuine CATCH if the "from" address is actually
+	// different from the live item's own current permalink - 2026-12-02
+	// spot check found many matches (e.g. /register/advantage, already
+	// that product's own real address) are the item's native URL, which
+	// WordPress resolves directly without ever reaching is_404() at all,
+	// regardless of this table. Those are harmless no-ops, not catches,
+	// so they are counted and shown separately rather than inflating the
+	// headline number.
+	$slug_match_disabled      = [];
+	$slug_match_enabled       = [];
+	$slug_match_already_live  = 0;
 	foreach ( $rows as $row ) {
 		$from = $norm( $row['rfrom'] );
 		$segs = array_values( array_filter( explode( '/', $from ) ) );
@@ -4680,7 +4689,12 @@ function adapt_pc_redirects_audit_page() {
 		$last = sanitize_title( end( $segs ) );
 		if ( isset( $live_slugs[ $last ] ) && 1 === count( $live_slugs[ $last ] ) ) {
 			$match_id = $live_slugs[ $last ][0];
-			$line     = $from . ' -> matches ' . get_post_type( $match_id ) . ' id ' . $match_id . ' (' . get_permalink( $match_id ) . ')';
+			$match_permalink = $norm( get_permalink( $match_id ) );
+			if ( $from === $match_permalink ) {
+				++$slug_match_already_live;
+				continue; // same address as the item's own URL - never a 404 to begin with.
+			}
+			$line = $from . ' -> matches ' . get_post_type( $match_id ) . ' id ' . $match_id . ' (' . get_permalink( $match_id ) . ')';
 			if ( $is_enabled( $row ) ) {
 				$slug_match_enabled[] = $line;
 			} else {
@@ -4689,9 +4703,9 @@ function adapt_pc_redirects_audit_page() {
 		}
 	}
 	echo '<h3>Old-slug fallback coverage check (diagnostic only, no write)</h3>';
-	echo '<p>Of all ' . esc_html( count( $rows ) ) . ' rows in this table, ' . esc_html( count( $slug_match_disabled ) + count( $slug_match_enabled ) ) . ' have a "from" address whose final slug exactly and unambiguously matches a currently published item of some public type.</p>';
-	echo '<p><strong>' . esc_html( count( $slug_match_disabled ) ) . ' of those are currently DISABLED</strong> - these are the ones that actually reach a genuine 404 today and so are what the widened old-slug fallback in functions.php will actually catch.</p>';
-	echo '<p>' . esc_html( count( $slug_match_enabled ) ) . ' more are still enabled - Permalinks Customizer itself still handles those directly, so the fallback never gets a turn for them; listed only for completeness.</p>';
+	echo '<p>' . esc_html( $slug_match_already_live ) . ' matches were excluded because the "from" address is already that item\'s own current URL (never a 404 regardless of this table - confirmed live, e.g. /register/advantage).</p>';
+	echo '<p>Of the remaining genuinely different old addresses, <strong>' . esc_html( count( $slug_match_disabled ) ) . ' are currently DISABLED and match a currently live item under a different address</strong> - these actually reach a genuine 404 today, and this is the real, actionable number for what the widened old-slug fallback in functions.php will catch.</p>';
+	echo '<p>' . esc_html( count( $slug_match_enabled ) ) . ' more also match but are still enabled - Permalinks Customizer itself still handles those directly, so the fallback never gets a turn for them; listed only for completeness.</p>';
 	echo '<h4>Sample: disabled rows the fallback will catch (up to 60)</h4><pre>' . esc_html( implode( "\n", array_slice( $slug_match_disabled, 0, 60 ) ) ) . '</pre>';
 	echo '<h4>Sample: still-enabled rows that also happen to match (up to 20, informational only)</h4><pre>' . esc_html( implode( "\n", array_slice( $slug_match_enabled, 0, 20 ) ) ) . '</pre>';
 
