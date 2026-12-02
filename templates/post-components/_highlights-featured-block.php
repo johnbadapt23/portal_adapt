@@ -515,6 +515,9 @@ if ( ! empty( $membership_allowed_ids ) ) {
 
                         <?php elseif ( get_sub_field( 'most_recent_or_most_popular' ) === 'types' ) : ?>
                             <?php
+                            // Default so the guard below can tell "no type term, don't
+                            // show this section" apart from "query ran, no results".
+                            $sidebar_posts = null;
                             $type_term = get_sub_field( 'type' );                            
                                 if ( $type_term ) {
 
@@ -538,12 +541,17 @@ if ( ! empty( $membership_allowed_ids ) ) {
                                         'tax_query'      => $tax_query,
                                     ];
 
+                                    // $args is only defined in the branch above - this ran
+                                    // a second, redundant WP_Query every time a type term
+                                    // was set, and read $args left over from an earlier
+                                    // section of this file (the wrong query entirely) when
+                                    // no type term was set. Removed; $sidebar_posts stays
+                                    // null in that case and the section below is skipped.
                                     $sidebar_posts = new WP_Query( $args );
                                 }
-                            $sidebar_posts = new WP_Query( $args );
                             ?>
 
-                            <?php if ( $sidebar_posts->have_posts() ) : ?>
+                            <?php if ( $sidebar_posts && $sidebar_posts->have_posts() ) : ?>
                                 <?php while ( $sidebar_posts->have_posts() ) : $sidebar_posts->the_post(); ?>
                                     <?php $post_id = get_the_ID(); ?>
 

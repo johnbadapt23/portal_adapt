@@ -7,6 +7,7 @@ if ( 0 == $current_user->ID ) {
 
 <?php
 global $displayed_posts;
+$members = ''; // default before the have_rows() check below, not just inside it
 // A leftover `$posts = new WP_Query( $args )` used to sit here, running
 // with $args undefined at that point (defined a few lines below for the
 // real query) and its result was never read anywhere in this file - a
