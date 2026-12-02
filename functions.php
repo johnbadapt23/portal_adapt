@@ -4517,7 +4517,7 @@ function adapt_pc_redirects_audit_page() {
 
 	// Step 4: pull every row (single query - this is what we're avoiding
 	// doing via 646 HTTP page loads).
-	$rows = $wpdb->get_results( "SELECT `{$col_from}` AS rfrom, `{$col_to}` AS rto" . ( $col_enable ? ", `{$col_enable}` AS renable" : '' ) . ( $col_type ? ", `{$col_type}` AS rtype" : '' ) . " FROM `{$best_table}`", ARRAY_A );
+	$rows = $wpdb->get_results( "SELECT id AS rid, `{$col_from}` AS rfrom, `{$col_to}` AS rto" . ( $col_enable ? ", `{$col_enable}` AS renable" : '' ) . ( $col_type ? ", `{$col_type}` AS rtype" : '' ) . " FROM `{$best_table}`", ARRAY_A );
 
 	echo '<h3>Total rows pulled: ' . esc_html( count( $rows ) ) . ' (enable column used: ' . esc_html( $col_enable ?: 'none found - treating all as enabled' ) . ')</h3>';
 
@@ -4546,8 +4546,9 @@ function adapt_pc_redirects_audit_page() {
 		return in_array( $v, [ '1', 'enabled', 'enable', 'yes', 'true', 'active' ], true );
 	};
 
-	$edges         = [];
-	$enabled_count = 0;
+	$edges          = [];
+	$enabled_rows   = []; // list of ['id'=>int,'from'=>string,'to'=>string] - one entry per enabled row, keeping the row's real id so a flagged chain can be traced back to the exact row(s) to disable.
+	$enabled_count  = 0;
 	$disabled_count = 0;
 	foreach ( $rows as $row ) {
 		if ( $is_enabled( $row ) ) {
@@ -4558,6 +4559,11 @@ function adapt_pc_redirects_audit_page() {
 				continue;
 			}
 			$edges[ $from ][] = $to;
+			$enabled_rows[]   = [
+				'id'   => (int) $row['rid'],
+				'from' => $from,
+				'to'   => $to,
+			];
 		} else {
 			++$disabled_count;
 		}
@@ -4624,47 +4630,66 @@ function adapt_pc_redirects_audit_page() {
 	}
 	echo '<p>Live published posts/partners indexed: ' . esc_html( count( $live_paths ) ) . '</p>';
 
-	// Resolve every "from" to its chain terminus, with cycle detection.
-	$ok          = 0;
-	$broken      = 0;
-	$cycles      = 0;
-	$broken_rows = [];
-	$cycle_rows  = [];
-	foreach ( $edges as $from => $tos ) {
-		foreach ( $tos as $to ) {
-			$chain   = [ $from, $to ];
-			$visited = [ $from => true, $to => true ];
-			$current = $to;
-			$is_cycle = false;
-			$hops     = 0;
-			while ( isset( $edges[ $current ] ) && $hops < 25 ) {
-				$next_options = $edges[ $current ];
-				$next         = $next_options[0]; // first match, same as the plugin would likely do.
-				if ( isset( $visited[ $next ] ) ) {
-					$is_cycle = true;
-					break;
-				}
-				$visited[ $next ] = true;
-				$chain[]          = $next;
-				$current          = $next;
-				++$hops;
-			}
+	// Resolve every ENABLED ROW (not just unique from/to pairs) to its
+	// chain terminus, with cycle and contradiction detection, and record
+	// each flagged row's real id in $flag_ids. This is what makes it
+	// possible to disable exactly the flagged rows afterward rather than
+	// only describe them - everything above this point is unchanged
+	// read-only analysis.
+	$ok           = 0;
+	$broken       = 0;
+	$cycles       = 0;
+	$contra_count = 0;
+	$broken_rows  = [];
+	$cycle_rows   = [];
+	$flag_ids     = []; // row id => 'contradiction' | 'cycle' | 'broken'. A row gets exactly one reason, checked in that priority order, so the counts below stay disjoint and sum to $enabled_count.
+	foreach ( $enabled_rows as $r ) {
+		$id   = $r['id'];
+		$from = $r['from'];
+		$to   = $r['to'];
 
-			if ( $is_cycle ) {
-				++$cycles;
-				if ( count( $cycle_rows ) < 40 ) {
-					$cycle_rows[] = implode( ' -> ', $chain ) . ' -> (loops back to ' . $next . ')';
-				}
-				continue;
-			}
+		// Contradictory on its own terms: some other enabled row points
+		// the reverse direction. Checked first since it's unambiguous.
+		if ( isset( $edges[ $to ] ) && in_array( $from, $edges[ $to ], true ) ) {
+			++$contra_count;
+			$flag_ids[ $id ] = 'contradiction';
+			continue;
+		}
 
-			if ( isset( $live_paths[ $current ] ) ) {
-				++$ok;
-			} else {
-				++$broken;
-				if ( count( $broken_rows ) < 60 ) {
-					$broken_rows[] = implode( ' -> ', $chain ) . ' [terminus not a currently live page]';
-				}
+		$chain    = [ $from, $to ];
+		$visited  = [ $from => true, $to => true ];
+		$current  = $to;
+		$is_cycle = false;
+		$hops     = 0;
+		while ( isset( $edges[ $current ] ) && $hops < 25 ) {
+			$next_options = $edges[ $current ];
+			$next         = $next_options[0]; // first match, same as the plugin would likely do.
+			if ( isset( $visited[ $next ] ) ) {
+				$is_cycle = true;
+				break;
+			}
+			$visited[ $next ] = true;
+			$chain[]          = $next;
+			$current          = $next;
+			++$hops;
+		}
+
+		if ( $is_cycle ) {
+			++$cycles;
+			$flag_ids[ $id ] = 'cycle';
+			if ( count( $cycle_rows ) < 40 ) {
+				$cycle_rows[] = implode( ' -> ', $chain ) . ' -> (loops back to ' . $next . ')';
+			}
+			continue;
+		}
+
+		if ( isset( $live_paths[ $current ] ) ) {
+			++$ok;
+		} else {
+			++$broken;
+			$flag_ids[ $id ] = 'broken';
+			if ( count( $broken_rows ) < 60 ) {
+				$broken_rows[] = implode( ' -> ', $chain ) . ' [terminus not a currently live page]';
 			}
 		}
 	}
@@ -4673,12 +4698,54 @@ function adapt_pc_redirects_audit_page() {
 	echo '<li>Chains landing on a currently live page (any public post type or term archive): ' . esc_html( $ok ) . '</li>';
 	echo '<li>Chains landing somewhere that is NOT currently live: ' . esc_html( $broken ) . '</li>';
 	echo '<li>Chains that loop (A eventually leads back to something already visited): ' . esc_html( $cycles ) . '</li>';
-	echo '<li>Directly contradictory pairs (A -> B and B -> A both enabled): ' . esc_html( count( $contradictions ) ) . '</li>';
+	echo '<li>Directly contradictory pairs (A -> B and B -> A both enabled): ' . esc_html( count( $contradictions ) ) . ' (' . esc_html( $contra_count ) . ' individual row(s))</li>';
+	echo '<li><strong>Total rows flagged to disable - broken + looping + contradictory, deduplicated: ' . esc_html( count( $flag_ids ) ) . '</strong></li>';
 	echo '</ul>';
 
 	echo '<h3>Sample: broken-terminus chains (up to 60)</h3><pre>' . esc_html( implode( "\n", $broken_rows ) ) . '</pre>';
 	echo '<h3>Sample: cyclical chains (up to 40)</h3><pre>' . esc_html( implode( "\n", $cycle_rows ) ) . '</pre>';
 	echo '<h3>Contradictory pairs (all, capped at 200 shown)</h3><pre>' . esc_html( implode( "\n", array_slice( array_keys( $contradictions ), 0, 200 ) ) ) . '</pre>';
+
+	// Step 5 (staging only, for now): offer to disable exactly the flagged
+	// rows. This never deletes anything - it sets the real "enable"
+	// column to 0, which is reversible (re-enable a row in the plugin's
+	// own UI, or re-run the equivalent UPDATE with 1). The id list used
+	// for the UPDATE is the $flag_ids computed above in THIS SAME
+	// request's fresh analysis - never anything read from the submitted
+	// form - so a tampered POST body cannot target different rows than
+	// what this page just showed.
+	echo '<h2>Disable flagged rows (sets enable = 0, does not delete)</h2>';
+
+	if ( isset( $_POST['adapt_pc_disable_nonce'] )
+		&& wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_pc_disable_nonce'] ) ), 'adapt_pc_disable_flagged' )
+		&& ! empty( $_POST['adapt_pc_confirm'] )
+	) {
+		$ids_to_disable = array_map( 'intval', array_keys( $flag_ids ) );
+		$updated        = 0;
+		foreach ( array_chunk( $ids_to_disable, 500 ) as $chunk ) {
+			if ( empty( $chunk ) ) {
+				continue;
+			}
+			$placeholders = implode( ',', array_fill( 0, count( $chunk ), '%d' ) );
+			// phpcs:ignore WordPress.DB -- table/column names come from SHOW TABLES/DESCRIBE above, not user input; every id is intval'd and passed as a prepared placeholder.
+			$sql = $wpdb->prepare( "UPDATE `{$best_table}` SET `{$col_enable}` = 0 WHERE id IN ( {$placeholders} )", $chunk );
+			$wpdb->query( $sql );
+			$updated += (int) $wpdb->rows_affected;
+		}
+		echo '<div class="notice notice-success"><p><strong>Done.</strong> Set enable = 0 on ' . esc_html( $updated ) . ' row(s) (targeted ' . esc_html( count( $ids_to_disable ) ) . '). Reload this page to see fresh before/after numbers.</p></div>';
+	} elseif ( isset( $_POST['adapt_pc_disable_nonce'] ) ) {
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed. Reload the page and try again.</p></div>';
+	}
+
+	if ( $flag_ids ) {
+		echo '<form method="post">';
+		wp_nonce_field( 'adapt_pc_disable_flagged', 'adapt_pc_disable_nonce' );
+		echo '<p><label><input type="checkbox" name="adapt_pc_confirm" value="1" required> I understand this will set <code>enable = 0</code> on ' . esc_html( count( $flag_ids ) ) . ' row(s) in <code>' . esc_html( $best_table ) . '</code> on THIS site. Rows are never deleted and this can be undone.</label></p>';
+		submit_button( 'Disable these ' . count( $flag_ids ) . ' flagged rows now' );
+		echo '</form>';
+	} else {
+		echo '<p>Nothing flagged - nothing to disable.</p>';
+	}
 
 	echo '</div>';
 }
