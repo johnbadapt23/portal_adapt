@@ -4410,3 +4410,235 @@ function adapt_redirect_missing_image_size_to_original() {
 	exit;
 }
 add_action( 'template_redirect', 'adapt_redirect_missing_image_size_to_original' );
+
+/**
+ * TEMPORARY, read-only diagnostic (remove once findings are captured -
+ * see the matching note in PROJECT-HANDOFF.md style used for the earlier
+ * autoloaded-options check).
+ *
+ * The Permalinks Customizer plugin keeps its own "Redirects" table -
+ * ~13,000 rows, auto-created for years whenever a post's custom permalink
+ * changed - and 2026-12-02 testing found it, not WordPress core, is the
+ * actual source of the audit's "redirects to a wrong, unrelated page"
+ * symptom (see the comment on adapt_redirect_old_slug_to_current_item()
+ * above). This page finds that table, follows every enabled redirect
+ * chain to its end, and flags rows whose chain does not land on a
+ * currently published item's real current permalink, plus any pair of
+ * rows that contradict each other (A -> B and B -> A both enabled). It
+ * makes no writes of any kind.
+ */
+add_action( 'admin_menu', function () {
+	add_management_page(
+		'PC Redirects Audit (temp)',
+		'PC Redirects Audit (temp)',
+		'manage_options',
+		'adapt-pc-redirects-audit',
+		'adapt_pc_redirects_audit_page'
+	);
+} );
+
+function adapt_pc_redirects_audit_page() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	global $wpdb;
+
+	echo '<div class="wrap"><h1>Permalinks Customizer Redirects Audit (temporary, read-only)</h1>';
+
+	// Step 1: find the table.
+	$candidates = $wpdb->get_col( "SHOW TABLES LIKE '%" . $wpdb->esc_like( 'redirect' ) . "%'" );
+	if ( empty( $candidates ) ) {
+		$candidates = $wpdb->get_col( "SHOW TABLES LIKE '%" . $wpdb->esc_like( 'permalink' ) . "%'" );
+	}
+
+	echo '<h2>Candidate tables</h2><table class="widefat"><tr><th>Table</th><th>Row count</th><th>Columns</th></tr>';
+	$best_table   = null;
+	$best_columns = [];
+	$best_diff    = PHP_INT_MAX;
+	foreach ( $candidates as $table ) {
+		// phpcs:ignore WordPress.DB -- table name comes from SHOW TABLES, not user input.
+		$count = (int) $wpdb->get_var( "SELECT COUNT(*) FROM `{$table}`" );
+		$cols  = $wpdb->get_col( "DESCRIBE `{$table}`", 0 );
+		echo '<tr><td>' . esc_html( $table ) . '</td><td>' . esc_html( $count ) . '</td><td>' . esc_html( implode( ', ', $cols ) ) . '</td></tr>';
+
+		$diff = abs( $count - 12907 );
+		if ( $diff < $best_diff && $count > 1000 ) {
+			$best_diff    = $diff;
+			$best_table   = $table;
+			$best_columns = $cols;
+		}
+	}
+	echo '</table>';
+
+	if ( ! $best_table ) {
+		echo '<p><strong>No clear candidate table found with a plausible row count. Stopping here - adjust the LIKE patterns above.</strong></p></div>';
+		return;
+	}
+
+	echo '<h2>Best match: <code>' . esc_html( $best_table ) . '</code></h2>';
+
+	// Step 2: show a few raw sample rows so column meaning can be confirmed.
+	$sample = $wpdb->get_results( "SELECT * FROM `{$best_table}` LIMIT 5", ARRAY_A );
+	echo '<h3>Sample rows (raw)</h3><pre>' . esc_html( print_r( $sample, true ) ) . '</pre>';
+
+	// Step 3: try to guess the from/to/status columns by name.
+	$col_from   = null;
+	$col_to     = null;
+	$col_status = null;
+	$col_type   = null;
+	foreach ( $best_columns as $c ) {
+		$lc = strtolower( $c );
+		if ( null === $col_from && ( false !== strpos( $lc, 'from' ) || false !== strpos( $lc, 'source' ) || false !== strpos( $lc, 'old' ) ) ) {
+			$col_from = $c;
+		}
+		if ( null === $col_to && ( false !== strpos( $lc, 'to' ) || false !== strpos( $lc, 'target' ) || false !== strpos( $lc, 'new' ) || false !== strpos( $lc, 'destination' ) ) ) {
+			$col_to = $c;
+		}
+		if ( null === $col_status && ( false !== strpos( $lc, 'status' ) || false !== strpos( $lc, 'enable' ) || false !== strpos( $lc, 'active' ) ) ) {
+			$col_status = $c;
+		}
+		if ( null === $col_type && false !== strpos( $lc, 'type' ) ) {
+			$col_type = $c;
+		}
+	}
+
+	echo '<h3>Guessed columns</h3><pre>' . esc_html( print_r( compact( 'col_from', 'col_to', 'col_status', 'col_type' ), true ) ) . '</pre>';
+
+	if ( ! $col_from || ! $col_to ) {
+		echo '<p><strong>Could not confidently guess the from/to columns from names alone - check the sample rows above and the full column list, then this script needs a manual column mapping.</strong></p></div>';
+		return;
+	}
+
+	// Step 4: pull every row (single query - this is what we're avoiding
+	// doing via 646 HTTP page loads).
+	$rows = $wpdb->get_results( "SELECT `{$col_from}` AS rfrom, `{$col_to}` AS rto" . ( $col_status ? ", `{$col_status}` AS rstatus" : '' ) . ( $col_type ? ", `{$col_type}` AS rtype" : '' ) . " FROM `{$best_table}`", ARRAY_A );
+
+	echo '<h3>Total rows pulled: ' . esc_html( count( $rows ) ) . '</h3>';
+
+	// Normalise a value to a path-only, trailing-slash-stripped string.
+	$norm = function ( $v ) {
+		$v = (string) $v;
+		$path = wp_parse_url( $v, PHP_URL_PATH );
+		if ( null === $path || '' === $path ) {
+			$path = $v;
+		}
+		return rtrim( $path, '/' );
+	};
+
+	// Build enabled from->to map (normalised), tracking duplicates.
+	$is_enabled = function ( $row ) use ( $col_status ) {
+		if ( ! $col_status ) {
+			return true; // no status column found - assume all count.
+		}
+		$v = strtolower( (string) $row['rstatus'] );
+		return in_array( $v, [ '1', 'enabled', 'enable', 'yes', 'true', 'active' ], true );
+	};
+
+	$edges         = [];
+	$enabled_count = 0;
+	$disabled_count = 0;
+	foreach ( $rows as $row ) {
+		if ( $is_enabled( $row ) ) {
+			++$enabled_count;
+			$from = $norm( $row['rfrom'] );
+			$to   = $norm( $row['rto'] );
+			if ( '' === $from || '' === $to || $from === $to ) {
+				continue;
+			}
+			$edges[ $from ][] = $to;
+		} else {
+			++$disabled_count;
+		}
+	}
+
+	echo '<p>Enabled: ' . esc_html( $enabled_count ) . ' / Disabled: ' . esc_html( $disabled_count ) . '</p>';
+
+	// Detect contradictory pairs: A->B and B->A both enabled.
+	$contradictions = [];
+	foreach ( $edges as $from => $tos ) {
+		foreach ( $tos as $to ) {
+			if ( isset( $edges[ $to ] ) && in_array( $from, $edges[ $to ], true ) ) {
+				$pair = [ $from, $to ];
+				sort( $pair );
+				$key = implode( ' <-> ', $pair );
+				$contradictions[ $key ] = $pair;
+			}
+		}
+	}
+
+	// Build current live permalink map: post + partners, published.
+	$posts = get_posts( [
+		'post_type'      => [ 'post', 'partners' ],
+		'post_status'    => 'publish',
+		'posts_per_page' => -1,
+		'no_found_rows'  => true,
+		'fields'         => 'ids',
+	] );
+	$live_paths = [];
+	foreach ( $posts as $post_id ) {
+		$permalink = get_permalink( $post_id );
+		if ( $permalink ) {
+			$p = $norm( $permalink );
+			$live_paths[ $p ] = $post_id;
+		}
+	}
+	echo '<p>Live published posts/partners indexed: ' . esc_html( count( $live_paths ) ) . '</p>';
+
+	// Resolve every "from" to its chain terminus, with cycle detection.
+	$ok          = 0;
+	$broken      = 0;
+	$cycles      = 0;
+	$broken_rows = [];
+	$cycle_rows  = [];
+	foreach ( $edges as $from => $tos ) {
+		foreach ( $tos as $to ) {
+			$chain   = [ $from, $to ];
+			$visited = [ $from => true, $to => true ];
+			$current = $to;
+			$is_cycle = false;
+			$hops     = 0;
+			while ( isset( $edges[ $current ] ) && $hops < 25 ) {
+				$next_options = $edges[ $current ];
+				$next         = $next_options[0]; // first match, same as the plugin would likely do.
+				if ( isset( $visited[ $next ] ) ) {
+					$is_cycle = true;
+					break;
+				}
+				$visited[ $next ] = true;
+				$chain[]          = $next;
+				$current          = $next;
+				++$hops;
+			}
+
+			if ( $is_cycle ) {
+				++$cycles;
+				if ( count( $cycle_rows ) < 40 ) {
+					$cycle_rows[] = implode( ' -> ', $chain ) . ' -> (loops back to ' . $next . ')';
+				}
+				continue;
+			}
+
+			if ( isset( $live_paths[ $current ] ) ) {
+				++$ok;
+			} else {
+				++$broken;
+				if ( count( $broken_rows ) < 60 ) {
+					$broken_rows[] = implode( ' -> ', $chain ) . ' [terminus not a live current post/partner]';
+				}
+			}
+		}
+	}
+
+	echo '<h2>Summary</h2><ul>';
+	echo '<li>Chains landing on a currently live post/partner permalink: ' . esc_html( $ok ) . '</li>';
+	echo '<li>Chains landing somewhere that is NOT a currently live post/partner permalink: ' . esc_html( $broken ) . '</li>';
+	echo '<li>Chains that loop (A eventually leads back to something already visited): ' . esc_html( $cycles ) . '</li>';
+	echo '<li>Directly contradictory pairs (A -> B and B -> A both enabled): ' . esc_html( count( $contradictions ) ) . '</li>';
+	echo '</ul>';
+
+	echo '<h3>Sample: broken-terminus chains (up to 60)</h3><pre>' . esc_html( implode( "\n", $broken_rows ) ) . '</pre>';
+	echo '<h3>Sample: cyclical chains (up to 40)</h3><pre>' . esc_html( implode( "\n", $cycle_rows ) ) . '</pre>';
+	echo '<h3>Contradictory pairs (all, capped at 200 shown)</h3><pre>' . esc_html( implode( "\n", array_slice( array_keys( $contradictions ), 0, 200 ) ) ) . '</pre>';
+
+	echo '</div>';
+}
