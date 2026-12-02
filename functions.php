@@ -4278,6 +4278,17 @@ add_filter( 'do_redirect_guess_404_permalink', '__return_false' );
  * Customizer's own Redirects table, not more code here. That is a data
  * clean-up task, separate from this commit.
  *
+ * 2026-12-02 follow-up: that data clean-up has now happened on staging (the
+ * ~5,200 broken/looping/contradictory rows in Permalinks Customizer's own
+ * table were disabled via the temporary audit tool above), which turns a
+ * batch of these old addresses into genuine 404s for the first time - this
+ * function's turn to try an exact-match before now. It was still only
+ * checking post_type post/partners, the same scope gap the audit tool itself
+ * had before being corrected to check every public, viewable post type -
+ * widened here to match, so a dead link to a page, event, advisor profile
+ * etc. that still exists under this exact slug is now also caught, not just
+ * a dead link to a plain post.
+ *
  * @see "Research portal audit 2026-11-27.xlsx", Platform issues tab.
  */
 function adapt_redirect_old_slug_to_current_item() {
@@ -4306,9 +4317,16 @@ function adapt_redirect_old_slug_to_current_item() {
 		return;
 	}
 
+	// Every public, viewable post type - not just post/partners - so a dead
+	// link to a page, event, advisor profile etc. is caught too, mirroring
+	// the same scope fix already made to the Permalinks Customizer audit
+	// tool's own live-page check above.
+	$public_types = get_post_types( [ 'public' => true ], 'names' );
+	unset( $public_types['attachment'] );
+
 	$matches = get_posts( [
 		'name'           => $slug,
-		'post_type'      => [ 'post', 'partners' ],
+		'post_type'      => array_values( $public_types ),
 		'post_status'    => 'publish',
 		'posts_per_page' => 2, // only need to know whether there's more than one
 		'no_found_rows'  => true,
