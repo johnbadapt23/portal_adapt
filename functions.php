@@ -3359,6 +3359,62 @@ function adapt_relocate_gated_downloads( $post_id ) {
             $row_index++;
         }
     }
+
+    // Safety-net sweep, reading wp_postmeta directly instead of going
+    // through ACF's repeater API at all.
+    //
+    // The Nov 23 security remediation found two separate ways the five
+    // ACF-based paths above can see nothing for a field that genuinely
+    // has a value in the database: a repeater's field group recreated
+    // with a new key, orphaning old stored meta under the previous key
+    // (confirmed root cause - have_rows()/get_field_object() silently
+    // return false for it, no error, nothing visibly wrong); and a
+    // second, never-fully-root-caused failure where even a currently
+    // valid field key was missed specifically when this function was
+    // run across many posts in a single request (a one-off backfill).
+    // Both were worked around at the time with a throwaway script that
+    // read wp_postmeta directly and bypassed ACF entirely - which is
+    // exactly what let it succeed where the ACF-based paths above did
+    // not. This makes that same bypass a permanent part of this
+    // function, not just a one-time fix: any future recurrence of
+    // either problem now self-heals the next time the post is saved,
+    // instead of silently leaving a file exposed again until someone
+    // notices and reruns a manual script by hand.
+    global $wpdb;
+    $raw_meta = $wpdb->get_results(
+        $wpdb->prepare(
+            "SELECT meta_key, meta_value FROM {$wpdb->postmeta} WHERE post_id = %d AND ( meta_key LIKE %s OR meta_key LIKE %s )",
+            $post_id,
+            '%' . $wpdb->esc_like( 'download_url' ),
+            '%' . $wpdb->esc_like( 'share_download_url' )
+        )
+    );
+    foreach ( $raw_meta as $meta_row ) {
+        $file_url = $meta_row->meta_value;
+        if ( ! is_string( $file_url ) || 0 !== strpos( $file_url, 'http' ) ) {
+            continue; // not a plain public URL - empty, serialized, or some other shape.
+        }
+        if ( strpos( $file_url, '/protected-reports/' ) !== false ) {
+            continue; // already relocated.
+        }
+
+        $src = adapt_resolve_upload_path_from_url( $file_url, $upload_dir );
+        if ( ! $src || ! file_exists( $src ) ) {
+            continue; // not an uploads URL, or the file is already gone/moved.
+        }
+
+        $basename = basename( $src );
+        $dest     = $protected_dir . '/' . $basename;
+        if ( file_exists( $dest ) && realpath( $dest ) !== realpath( $src ) ) {
+            $dest = $protected_dir . '/' . $post_id . '_' . $basename;
+        }
+
+        if ( @rename( $src, $dest ) ) {
+            update_post_meta( $post_id, $meta_row->meta_key, $protected_url . '/' . basename( $dest ) );
+        } else {
+            error_log( "adapt_relocate_gated_downloads: safety-net sweep failed to move {$src} to {$dest} for post {$post_id} (meta key {$meta_row->meta_key})" );
+        }
+    }
 }
 
 /**
