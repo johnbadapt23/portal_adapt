@@ -4509,28 +4509,40 @@ function adapt_pc_redirects_audit_page() {
 		return;
 	}
 
+	// The table actually has a dedicated boolean "enable" column (1/0) -
+	// separate from "redirect_status", whose values are "auto"/"manual"
+	// (how the row was created, not whether it's active). Use "enable"
+	// directly when it exists; fall back to the guessed status column.
+	$col_enable = in_array( 'enable', $best_columns, true ) ? 'enable' : $col_status;
+
 	// Step 4: pull every row (single query - this is what we're avoiding
 	// doing via 646 HTTP page loads).
-	$rows = $wpdb->get_results( "SELECT `{$col_from}` AS rfrom, `{$col_to}` AS rto" . ( $col_status ? ", `{$col_status}` AS rstatus" : '' ) . ( $col_type ? ", `{$col_type}` AS rtype" : '' ) . " FROM `{$best_table}`", ARRAY_A );
+	$rows = $wpdb->get_results( "SELECT `{$col_from}` AS rfrom, `{$col_to}` AS rto" . ( $col_enable ? ", `{$col_enable}` AS renable" : '' ) . ( $col_type ? ", `{$col_type}` AS rtype" : '' ) . " FROM `{$best_table}`", ARRAY_A );
 
-	echo '<h3>Total rows pulled: ' . esc_html( count( $rows ) ) . '</h3>';
+	echo '<h3>Total rows pulled: ' . esc_html( count( $rows ) ) . ' (enable column used: ' . esc_html( $col_enable ?: 'none found - treating all as enabled' ) . ')</h3>';
 
-	// Normalise a value to a path-only, trailing-slash-stripped string.
+	// Normalise a value to a path-only string with exactly one leading
+	// slash and no trailing slash. Rows in this table are inconsistent
+	// about leading slashes (some have one, some don't), and get_permalink()
+	// always returns an absolute URL (so always has one after parsing) -
+	// without this, nothing would ever match even when it genuinely should.
 	$norm = function ( $v ) {
-		$v = (string) $v;
+		$v    = (string) $v;
 		$path = wp_parse_url( $v, PHP_URL_PATH );
 		if ( null === $path || '' === $path ) {
 			$path = $v;
 		}
-		return rtrim( $path, '/' );
+		$path = '/' . ltrim( $path, '/' );
+		$path = rtrim( $path, '/' );
+		return ( '' === $path ) ? '/' : $path;
 	};
 
 	// Build enabled from->to map (normalised), tracking duplicates.
-	$is_enabled = function ( $row ) use ( $col_status ) {
-		if ( ! $col_status ) {
-			return true; // no status column found - assume all count.
+	$is_enabled = function ( $row ) use ( $col_enable ) {
+		if ( ! $col_enable ) {
+			return true; // no usable column found - assume all count.
 		}
-		$v = strtolower( (string) $row['rstatus'] );
+		$v = strtolower( trim( (string) $row['renable'] ) );
 		return in_array( $v, [ '1', 'enabled', 'enable', 'yes', 'true', 'active' ], true );
 	};
 
