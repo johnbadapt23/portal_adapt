@@ -4285,6 +4285,13 @@ add_filter( 'do_redirect_guess_404_permalink', '__return_false' );
  * @see "Research portal audit 2026-11-27.xlsx", Platform issues tab.
  */
 function adapt_redirect_old_slug_to_current_item() {
+	// TEMPORARY diagnostic header - remove once the priority-ordering issue
+	// is confirmed/resolved. Proves whether this callback is even reached,
+	// and what is_404() reads as, without changing any behaviour.
+	if ( ! headers_sent() ) {
+		header( 'X-Adapt-Redirect-Debug: entered,is404=' . ( is_404() ? '1' : '0' ) );
+	}
+
 	if ( ! is_404() || 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
 		return;
 	}
