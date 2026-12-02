@@ -4578,20 +4578,48 @@ function adapt_pc_redirects_audit_page() {
 		}
 	}
 
-	// Build current live permalink map: post + partners, published.
+	// Build current live permalink map across every public, viewable post
+	// type (not just post/partners) - a destination landing on an event,
+	// a page, an advisor profile etc. is just as "live" as a plain post,
+	// and only checking two types would wrongly flag those as broken.
+	$public_types = get_post_types( [ 'public' => true ], 'names' );
+	unset( $public_types['attachment'] );
+	$public_types = array_values( $public_types );
+
 	$posts = get_posts( [
-		'post_type'      => [ 'post', 'partners' ],
+		'post_type'      => $public_types,
 		'post_status'    => 'publish',
 		'posts_per_page' => -1,
 		'no_found_rows'  => true,
 		'fields'         => 'ids',
 	] );
+	echo '<p>Public post types checked: ' . esc_html( implode( ', ', $public_types ) ) . ' (' . esc_html( count( $posts ) ) . ' published items)</p>';
+
+	// Also check term archive links (categories/tags/custom taxonomies),
+	// since a redirect can legitimately land on an archive, not just a
+	// single item.
+	$taxonomies = get_taxonomies( [ 'public' => true ], 'names' );
+	$terms      = get_terms( [ 'taxonomy' => $taxonomies, 'hide_empty' => false ] );
+	if ( is_wp_error( $terms ) ) {
+		$terms = [];
+	}
+	echo '<p>Public taxonomies checked: ' . esc_html( implode( ', ', $taxonomies ) ) . ' (' . esc_html( count( $terms ) ) . ' terms)</p>';
+
 	$live_paths = [];
 	foreach ( $posts as $post_id ) {
 		$permalink = get_permalink( $post_id );
 		if ( $permalink ) {
 			$p = $norm( $permalink );
 			$live_paths[ $p ] = $post_id;
+		}
+	}
+	foreach ( $terms as $term ) {
+		$link = get_term_link( $term );
+		if ( ! is_wp_error( $link ) && $link ) {
+			$p = $norm( $link );
+			if ( ! isset( $live_paths[ $p ] ) ) {
+				$live_paths[ $p ] = 'term:' . $term->term_id;
+			}
 		}
 	}
 	echo '<p>Live published posts/partners indexed: ' . esc_html( count( $live_paths ) ) . '</p>';
@@ -4635,15 +4663,15 @@ function adapt_pc_redirects_audit_page() {
 			} else {
 				++$broken;
 				if ( count( $broken_rows ) < 60 ) {
-					$broken_rows[] = implode( ' -> ', $chain ) . ' [terminus not a live current post/partner]';
+					$broken_rows[] = implode( ' -> ', $chain ) . ' [terminus not a currently live page]';
 				}
 			}
 		}
 	}
 
 	echo '<h2>Summary</h2><ul>';
-	echo '<li>Chains landing on a currently live post/partner permalink: ' . esc_html( $ok ) . '</li>';
-	echo '<li>Chains landing somewhere that is NOT a currently live post/partner permalink: ' . esc_html( $broken ) . '</li>';
+	echo '<li>Chains landing on a currently live page (any public post type or term archive): ' . esc_html( $ok ) . '</li>';
+	echo '<li>Chains landing somewhere that is NOT currently live: ' . esc_html( $broken ) . '</li>';
 	echo '<li>Chains that loop (A eventually leads back to something already visited): ' . esc_html( $cycles ) . '</li>';
 	echo '<li>Directly contradictory pairs (A -> B and B -> A both enabled): ' . esc_html( count( $contradictions ) ) . '</li>';
 	echo '</ul>';
