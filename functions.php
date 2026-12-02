@@ -4648,6 +4648,38 @@ function adapt_pc_redirects_audit_page() {
 	}
 	echo '<p>Live published posts/partners indexed: ' . esc_html( count( $live_paths ) ) . '</p>';
 
+	// Diagnostic only, no write: of EVERY row in this table (enabled or
+	// not - this is independent of the disable action above), how many
+	// have a "from" address whose final URL segment is an exact,
+	// unambiguous match for a currently published item's own slug, under
+	// the same expanded post-type list adapt_redirect_old_slug_to_current_item()
+	// now checks in functions.php. This is what that function would
+	// actually catch on a genuine 404 for that address - it answers
+	// whether widening it was worth doing for this specific dataset.
+	$live_slugs = [];
+	foreach ( $posts as $post_id ) {
+		$post_slug = get_post_field( 'post_name', $post_id );
+		if ( $post_slug ) {
+			$live_slugs[ $post_slug ][] = $post_id;
+		}
+	}
+	$slug_match_rows = [];
+	foreach ( $rows as $row ) {
+		$from = $norm( $row['rfrom'] );
+		$segs = array_values( array_filter( explode( '/', $from ) ) );
+		if ( empty( $segs ) ) {
+			continue;
+		}
+		$last = sanitize_title( end( $segs ) );
+		if ( isset( $live_slugs[ $last ] ) && 1 === count( $live_slugs[ $last ] ) ) {
+			$match_id        = $live_slugs[ $last ][0];
+			$slug_match_rows[] = $from . ' -> matches ' . get_post_type( $match_id ) . ' id ' . $match_id . ' (' . get_permalink( $match_id ) . ')';
+		}
+	}
+	echo '<h3>Old-slug fallback coverage check (diagnostic only, no write)</h3>';
+	echo '<p>Of all ' . esc_html( count( $rows ) ) . ' rows in this table, ' . esc_html( count( $slug_match_rows ) ) . ' have a "from" address whose final slug exactly and unambiguously matches a currently published item of some public type - this is what the widened old-slug fallback in functions.php would catch on a genuine 404 for that exact address.</p>';
+	echo '<pre>' . esc_html( implode( "\n", array_slice( $slug_match_rows, 0, 60 ) ) ) . '</pre>';
+
 	// Resolve every ENABLED ROW (not just unique from/to pairs) to its
 	// chain terminus, with cycle and contradiction detection, and record
 	// each flagged row's real id in $flag_ids. This is what makes it
