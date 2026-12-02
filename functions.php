@@ -4333,20 +4333,20 @@ function adapt_redirect_old_slug_to_current_item() {
 	wp_safe_redirect( get_permalink( $matches[0] ), 301 );
 	exit;
 }
-// Priority 1 (not the default 10) is required: WordPress's own core
-// wp_old_slug_redirect() and redirect_canonical() are also hooked on
-// template_redirect at the default priority 10, and wp_old_slug_redirect()
-// runs first among those because it's registered during core bootstrap,
-// long before this theme's functions.php loads. Checked verbatim against a
-// 2026-12-02 sample of 70 real broken-link rows: at priority 10 this function
-// never ran even once - wp_old_slug_redirect() had already matched (on old,
-// often unrelated historical post slugs recorded in _wp_old_slug postmeta)
-// and redirected for every single one, landing on the wrong page in 67 of
-// the 70. is_404() is already settled by the main query before
-// template_redirect fires, so an earlier priority doesn't change whether this
-// should run - only whether it gets to run before core's own, less precise,
-// history-based guess does.
-add_action( 'template_redirect', 'adapt_redirect_old_slug_to_current_item', 1 );
+// Hooked on 'wp', not 'template_redirect'. A priority-1 template_redirect
+// registration (tried and reverted - see git history) did not work: a debug
+// header proved this callback was never even reached for the affected
+// URLs, meaning whatever intercepts them exits before template_redirect
+// fires at all, so no priority on that action could ever win the race.
+// 'wp' fires strictly earlier in WP's own request lifecycle
+// (WP::main() -> parse_request() -> send_headers() -> query_posts() ->
+// handle_404() -> the 'wp' action -> 'template_redirect'), after is_404()
+// is already fully settled by handle_404(), so this is not a timing
+// gamble - it runs before WordPress's own wp_old_slug_redirect() /
+// redirect_canonical() and any plugin's template_redirect-based redirect
+// handling can act, every time, by construction rather than by priority
+// number.
+add_action( 'wp', 'adapt_redirect_old_slug_to_current_item' );
 
 /**
  * S-08 (portal audit 2026-11-27): the Data & AI Edge event tag's slug was
