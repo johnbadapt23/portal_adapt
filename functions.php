@@ -4225,30 +4225,16 @@ function adapt_can_view_market_narratives(): bool {
 }
 
 /**
- * Stop WordPress from silently "best guessing" a redirect for an old or
- * retired item address.
+ * Stop WordPress's OWN old-slug guesser from silently "best guessing" a
+ * redirect for an old or retired item address.
  *
- * Portal audit 2026-11-27 (Site-wide issues S-01 / S-02 / S-12): most of
- * the portal's 602 broken portal links trace back to one root cause --
- * WordPress's own wp_old_slug_redirect() / redirect_canonical() behaviour
- * (identifiable by the response header `x-redirect-by: WordPress`). When a
- * visitor hits a pre-migration URL that no longer matches any post slug,
- * WordPress tries to guess the post the visitor meant and 301s to it. On
- * this portal that guess is wrong often enough to chain through two to
- * four other stale addresses before landing on an unrelated item -- 323 of
- * the audited links end on one unrelated "How Urgent Is Sustainability for
- * Australian Organisations" item (whose own address now 404s), and 53 end
- * on a stock image -- rather than the visitor simply getting a clean 404.
- *
- * Disabling the guess here makes a dead old link 404 immediately and
- * honestly instead of silently redirecting a visitor to the wrong page.
- * This does not by itself fix the 602 broken-link rows: the correct old
- * to new address for each one still needs to be worked out and added as
- * an explicit redirect (a job for a redirects plugin or hosting-level
- * rule, since mapping each old address to the right current item is
- * editorial/content work, not something safe to infer from code). This
- * change only removes the actively misleading guess-and-redirect
- * behaviour the audit flagged as the fix-this-first root cause.
+ * Portal audit 2026-11-27 (Site-wide issues S-01 / S-02 / S-12) flagged
+ * 602 broken portal links. This disables WordPress core's own
+ * wp_old_slug_redirect()/redirect_canonical() fuzzy-guess fallback, which
+ * is a real and worthwhile fix on its own merits - but 2026-12-02 testing
+ * (see note on adapt_redirect_old_slug_to_current_item() below) found it is
+ * NOT the main source of the wrong redirects the audit saw. Keep this; it
+ * just isn't the whole story.
  *
  * @see https://developer.wordpress.org/reference/hooks/do_redirect_guess_404_permalink/
  */
@@ -4265,33 +4251,36 @@ add_filter( 'do_redirect_guess_404_permalink', '__return_false' );
  * just at a new address after the site's topic restructure. Checking the
  * audit workbook's 600 broken portal-link rows against the live site's
  * current item slugs (via the REST API, read only) found that 447 of them
- * resolve to exactly one current, published item (across the "Posts" and
- * "Executive Advisors" content types) by an EXACT final-slug match - not a
- * fuzzy guess.
+ * resolve to exactly one current, published item by an EXACT final-slug
+ * match - not a fuzzy guess.
  *
- * That exactness is the deliberate difference from WordPress's own old-slug
- * guesser disabled above: this only ever fires when there is one single,
- * exact post_name match for the dead URL's last segment. If there is no
- * match, or - in principle, should a slug ever collide across content
- * types - more than one, this does nothing and the clean 404 from the fix
- * above stands. It never guesses between candidates the way the disabled
- * core behaviour did.
+ * IMPORTANT, found 2026-12-02 after this shipped: this function is NOT
+ * the fix for most of those 447 rows in practice. The real source of the
+ * audit's "redirects to a wrong, unrelated page" symptom is the
+ * Permalinks Customizer plugin's own "Redirects" table (wp-admin ->
+ * Permalinks Customizer -> Redirects) - a ~13,000-row, years-accumulated
+ * history of old-custom-permalink -> new-custom-permalink mappings that
+ * plugin auto-creates whenever a post's custom permalink changes. It
+ * resolves an exact path match against that table and redirects before
+ * WordPress's own query runs at all (is_404() is FALSE the whole time,
+ * confirmed via a debug header and via Redirection's 404 monitor logging
+ * zero hits for these URLs), so nothing hooked anywhere in this file -
+ * tried at template_redirect priority 1, and then at the earlier 'wp'
+ * action, neither made any difference - ever gets a turn. Several rows in
+ * that table are themselves wrong or contradictory (A -> B and B -> A both
+ * enabled), which is what produces the audit's "chains through two to
+ * four stale addresses before landing on an unrelated item" symptom.
  *
- * The remaining ~150 broken-link rows have no current item with that exact
- * slug (the content was genuinely retired, renamed, or the link was wrong
- * to begin with) - those still need a person who knows the content to
- * decide where each one should point, same as before.
+ * This function is left in - harmless, and it still correctly handles any
+ * dead link whose slug has NO conflicting entry in that plugin's table, by
+ * the same exact-match logic described above - but fixing the bulk of the
+ * 447 rows means cleaning up the wrong/contradictory rows in Permalinks
+ * Customizer's own Redirects table, not more code here. That is a data
+ * clean-up task, separate from this commit.
  *
  * @see "Research portal audit 2026-11-27.xlsx", Platform issues tab.
  */
 function adapt_redirect_old_slug_to_current_item() {
-	// TEMPORARY diagnostic header - remove once the priority-ordering issue
-	// is confirmed/resolved. Proves whether this callback is even reached,
-	// and what is_404() reads as, without changing any behaviour.
-	if ( ! headers_sent() ) {
-		header( 'X-Adapt-Redirect-Debug: entered,is404=' . ( is_404() ? '1' : '0' ) );
-	}
-
 	if ( ! is_404() || 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
 		return;
 	}
