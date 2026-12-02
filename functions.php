@@ -4253,3 +4253,77 @@ function adapt_can_view_market_narratives(): bool {
  * @see https://developer.wordpress.org/reference/hooks/do_redirect_guess_404_permalink/
  */
 add_filter( 'do_redirect_guess_404_permalink', '__return_false' );
+
+/**
+ * Redirect a dead old-style portal link straight to its current address,
+ * when - and only when - the old address's final path segment is an exact,
+ * unambiguous match for a currently published item's slug.
+ *
+ * Portal audit 2026-11-27: 602 broken portal links on 108 items, almost all
+ * pre-restructure addresses (e.g. /strategic-business-initiatives/...,
+ * /applications/..., /ecosystem-partners/...) whose content still exists,
+ * just at a new address after the site's topic restructure. Checking the
+ * audit workbook's 600 broken portal-link rows against the live site's
+ * current item slugs (via the REST API, read only) found that 447 of them
+ * resolve to exactly one current, published item (across the "Posts" and
+ * "Executive Advisors" content types) by an EXACT final-slug match - not a
+ * fuzzy guess.
+ *
+ * That exactness is the deliberate difference from WordPress's own old-slug
+ * guesser disabled above: this only ever fires when there is one single,
+ * exact post_name match for the dead URL's last segment. If there is no
+ * match, or - in principle, should a slug ever collide across content
+ * types - more than one, this does nothing and the clean 404 from the fix
+ * above stands. It never guesses between candidates the way the disabled
+ * core behaviour did.
+ *
+ * The remaining ~150 broken-link rows have no current item with that exact
+ * slug (the content was genuinely retired, renamed, or the link was wrong
+ * to begin with) - those still need a person who knows the content to
+ * decide where each one should point, same as before.
+ *
+ * @see "Research portal audit 2026-11-27.xlsx", Platform issues tab.
+ */
+function adapt_redirect_old_slug_to_current_item() {
+	if ( ! is_404() || 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+		return;
+	}
+
+	$path = wp_parse_url( esc_url_raw( $_SERVER['REQUEST_URI'] ?? '' ), PHP_URL_PATH );
+	if ( ! $path ) {
+		return;
+	}
+	$path = rawurldecode( $path );
+
+	// Never touch core/admin/API routes - these wouldn't normally reach a
+	// 404 template anyway, but belt and braces.
+	if ( preg_match( '#^/(wp-admin|wp-login\.php|wp-json|wp-content)(/|$)#', $path ) ) {
+		return;
+	}
+
+	$segments = array_values( array_filter( explode( '/', $path ) ) );
+	if ( empty( $segments ) ) {
+		return;
+	}
+	$slug = sanitize_title( end( $segments ) );
+	if ( '' === $slug ) {
+		return;
+	}
+
+	$matches = get_posts( [
+		'name'           => $slug,
+		'post_type'      => [ 'post', 'partners' ],
+		'post_status'    => 'publish',
+		'posts_per_page' => 2, // only need to know whether there's more than one
+		'no_found_rows'  => true,
+		'orderby'        => 'none',
+	] );
+
+	if ( 1 !== count( $matches ) ) {
+		return; // no match, or an ambiguous one - leave the clean 404 alone.
+	}
+
+	wp_safe_redirect( get_permalink( $matches[0] ), 301 );
+	exit;
+}
+add_action( 'template_redirect', 'adapt_redirect_old_slug_to_current_item' );
