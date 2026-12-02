@@ -4350,3 +4350,54 @@ function adapt_redirect_old_data_egde_term() {
 	exit;
 }
 add_action( 'template_redirect', 'adapt_redirect_old_data_egde_term' );
+
+/**
+ * Serve the full-size image when only a cropped/resized WordPress-generated
+ * size (e.g. -1024x576.jpeg) is missing from disk but the original upload
+ * is still there.
+ *
+ * Portal audit 2026-11-27 found four such 404s (P-0603 to P-0606): in each
+ * case the original image file (eg ..._001.jpeg) loads fine, only the one
+ * generated size referenced in the post content is gone - most likely
+ * never regenerated after a past media change, or removed by a cleanup
+ * pass that didn't know the content still linked to it directly.
+ *
+ * This is a narrow, mechanical check: it only fires on an actual 404 for
+ * an uploads-folder URL whose name matches WordPress's own "-WIDTHxHEIGHT"
+ * generated-size suffix, and only redirects when the original file (same
+ * name with that suffix removed) genuinely exists on disk. If the original
+ * is gone too, this does nothing and the 404 stands.
+ */
+function adapt_redirect_missing_image_size_to_original() {
+	if ( ! is_404() || 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+		return;
+	}
+
+	$path = (string) wp_parse_url( esc_url_raw( $_SERVER['REQUEST_URI'] ?? '' ), PHP_URL_PATH );
+	if ( ! $path ) {
+		return;
+	}
+
+	$upload_dir     = wp_upload_dir();
+	$base_url_path  = (string) wp_parse_url( $upload_dir['baseurl'], PHP_URL_PATH );
+	if ( '' === $base_url_path || 0 !== strpos( $path, $base_url_path . '/' ) ) {
+		return; // not an uploads-folder URL.
+	}
+
+	// WordPress's own generated-size suffix, right before an image
+	// extension (eg "-1024x576.jpeg", "-150x150.png").
+	if ( ! preg_match( '#^(.+)-\d+x\d+(\.(?:jpe?g|png|gif|webp|bmp))$#i', $path, $m ) ) {
+		return;
+	}
+	$original_path = $m[1] . $m[2];
+	$relative      = substr( $original_path, strlen( $base_url_path ) );
+	$disk_path     = $upload_dir['basedir'] . $relative;
+
+	if ( ! file_exists( $disk_path ) ) {
+		return; // the original is gone too - nothing safe to do here.
+	}
+
+	wp_safe_redirect( $upload_dir['baseurl'] . $relative, 301 );
+	exit;
+}
+add_action( 'template_redirect', 'adapt_redirect_missing_image_size_to_original' );
