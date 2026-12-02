@@ -4327,3 +4327,26 @@ function adapt_redirect_old_slug_to_current_item() {
 	exit;
 }
 add_action( 'template_redirect', 'adapt_redirect_old_slug_to_current_item' );
+
+/**
+ * S-08 (portal audit 2026-11-27): the Data & AI Edge event tag's slug was
+ * misspelt "data-egde" (term already corrected to "data-edge" in the admin
+ * on 2 Dec 2026). WordPress has no equivalent of its post-slug redirect for
+ * terms, so this is the one explicit 301 that correction leaves dead.
+ */
+function adapt_redirect_old_data_egde_term() {
+	if ( 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+		return;
+	}
+	$path = rtrim( (string) wp_parse_url( esc_url_raw( $_SERVER['REQUEST_URI'] ?? '' ), PHP_URL_PATH ), '/' );
+	if ( '/insights-event/data-egde' !== $path ) {
+		return;
+	}
+	$term = get_term_by( 'slug', 'data-edge', 'insights-event' );
+	if ( ! $term || is_wp_error( $term ) ) {
+		return;
+	}
+	wp_safe_redirect( get_term_link( $term ), 301 );
+	exit;
+}
+add_action( 'template_redirect', 'adapt_redirect_old_data_egde_term' );
