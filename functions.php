@@ -2788,6 +2788,16 @@ add_action( 'delete_term', 'adapt_invalidate_pool_cache' );
  * '/wp-content/uploads' marker in the URL's path, so it resolves correctly
  * regardless of which domain/scheme the URL happens to use, as long as the
  * relative path under uploads is correct for THIS server.
+ *
+ * 2026-12-02: also rawurldecode()s the relative path before treating it as
+ * a filesystem path. wp_parse_url()'s 'path' component is the raw,
+ * still-percent-encoded URL path - a filename containing a space, an
+ * en-dash, or any other character WordPress's uploader percent-encodes in
+ * the stored URL (e.g. "Report%20%E2%80%93%20Q3.pdf") would otherwise
+ * never match the real on-disk filename, so file_exists() would silently
+ * report false even though the file is genuinely there. Flagged as a
+ * known gap in the Nov 23 gated-download security remediation; this is
+ * the fix for it.
  */
 function adapt_resolve_upload_path_from_url( $file_url, $upload_dir ) {
 	$parsed = wp_parse_url( $file_url );
@@ -2799,7 +2809,7 @@ function adapt_resolve_upload_path_from_url( $file_url, $upload_dir ) {
 		return false;
 	}
 
-	$relative = substr( $path, $pos + strlen( $marker ) );
+	$relative = rawurldecode( substr( $path, $pos + strlen( $marker ) ) );
 	return $upload_dir['basedir'] . $relative;
 }
 
