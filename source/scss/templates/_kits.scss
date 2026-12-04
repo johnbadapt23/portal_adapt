@@ -3651,6 +3651,17 @@ body .mfp-wrap.form-container .login-form-container .mp_wrapper form span.sectio
 body .mfp-wrap.form-container .login-form-container .mp_wrapper form span.section-details p {
 	display: block;
 }
+// Registration popup fixes. The two display: block rules above out-rank the
+// original rule that hides the interests heading in this popup, so
+// "What are you interested in?" was showing squashed between Company name
+// and Job title. Hide it again with a more specific selector. Also align the
+// intro line under the popup heading with the rest of the form (left).
+body .mfp-wrap.form-container .login-form-container .mp_wrapper form span.section-details.custom-fields-section > h4.form-title {
+	display: none;
+}
+body .mfp-wrap.form-container .login-form-container .form > p {
+	text-align: left;
+}
 body section.two-column-list .container .column-container .column {
 	display: block;
 }
