@@ -5336,3 +5336,134 @@ function adapt_apply_audit_redirect_map() {
 	exit;
 }
 add_action( 'init', 'adapt_apply_audit_redirect_map', 1 );
+
+/**
+ * Temporary admin tool: gated download links that don't point at a
+ * protected file (portal audit 2026-11-27, download faults P-0607/P-0609).
+ *
+ * 7 Dec 2026: those two items' download_url held the address of the PDF's
+ * media library page (e.g. /adapt-research-market-trend-report-...), not
+ * the PDF itself. The download handler could not resolve it to a file, so
+ * the button returned the web page, and because the file was never
+ * relocated the PDF stayed publicly downloadable at its normal uploads
+ * address. This page lists every published item with the same problem,
+ * plus items whose download file is still sitting in the public uploads
+ * folder, and on a confirmed POST points each media-page link at its file
+ * and runs the existing relocation (adapt_relocate_gated_downloads()) so
+ * the file moves into protected-reports.
+ */
+add_action( 'admin_menu', function () {
+	add_management_page(
+		'Download Links Audit (temp)',
+		'Download Links Audit (temp)',
+		'manage_options',
+		'adapt-download-links-audit',
+		'adapt_download_links_audit_page'
+	);
+} );
+
+function adapt_download_links_audit_rows() {
+	global $wpdb;
+	$home = untrailingslashit( home_url() );
+	$rows = $wpdb->get_results(
+		"SELECT pm.meta_id, pm.post_id, pm.meta_key, pm.meta_value FROM {$wpdb->postmeta} pm
+		JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+		WHERE p.post_status = 'publish' AND p.post_type NOT IN ( 'revision', 'acf-field', 'acf-field-group' )
+		AND pm.meta_key LIKE '%download_url' AND pm.meta_key NOT LIKE '\\_%' AND pm.meta_value LIKE 'http%'"
+	);
+	$out = [];
+	foreach ( $rows as $r ) {
+		$value = trim( $r->meta_value );
+		$entry = [
+			'row'    => $r,
+			'status' => '',
+			'file'   => '',
+		];
+		if ( false !== strpos( $value, '/protected-reports/' ) ) {
+			continue; // already protected.
+		}
+		if ( false !== strpos( $value, '/wp-content/uploads/' ) ) {
+			$upload_dir = wp_get_upload_dir();
+			$src        = adapt_resolve_upload_path_from_url( $value, $upload_dir );
+			$entry['status'] = ( $src && file_exists( $src ) ) ? 'public file' : 'file missing';
+			$out[]           = $entry;
+			continue;
+		}
+		if ( 0 !== strpos( $value, $home ) ) {
+			continue; // external link, e.g. HubSpot - not ours to move.
+		}
+		$path = trim( (string) wp_parse_url( $value, PHP_URL_PATH ), '/' );
+		$slug = basename( $path );
+		$att  = $slug ? get_posts( [
+			'name'           => $slug,
+			'post_type'      => 'attachment',
+			'post_status'    => 'inherit',
+			'posts_per_page' => 2,
+			'no_found_rows'  => true,
+		] ) : [];
+		if ( 1 === count( $att ) && get_attached_file( $att[0]->ID ) && file_exists( get_attached_file( $att[0]->ID ) ) ) {
+			$entry['status'] = 'media page';
+			$entry['file']   = wp_get_attachment_url( $att[0]->ID );
+		} else {
+			$entry['status'] = 'not a file';
+		}
+		$out[] = $entry;
+	}
+	return $out;
+}
+
+function adapt_download_links_audit_page() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	echo '<div class="wrap"><h1>Download links audit (temporary)</h1>';
+
+	$rows   = adapt_download_links_audit_rows();
+	$counts = array_count_values( wp_list_pluck( $rows, 'status' ) );
+	echo '<p>Published download links that are not in protected-reports: ' . count( $rows ) . '. ';
+	foreach ( $counts as $k => $v ) {
+		echo esc_html( $k ) . ': <strong>' . (int) $v . '</strong>. ';
+	}
+	echo '</p><p><strong>media page</strong> = points at a media library page whose file exists (fixable). <strong>public file</strong> = a real file still in public uploads (fixable by relocating). <strong>file missing</strong> / <strong>not a file</strong> = needs the report file re-uploaded.</p>';
+
+	$fixable_posts = [];
+	foreach ( $rows as $e ) {
+		if ( in_array( $e['status'], [ 'media page', 'public file' ], true ) ) {
+			$fixable_posts[ (int) $e['row']->post_id ] = true;
+		}
+	}
+
+	if ( isset( $_POST['adapt_dlfix_nonce'] ) ) {
+		if ( wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_dlfix_nonce'] ) ), 'adapt_dlfix' ) && ! empty( $_POST['adapt_dlfix_confirm'] ) ) {
+			foreach ( $rows as $e ) {
+				if ( 'media page' === $e['status'] ) {
+					add_post_meta( (int) $e['row']->post_id, '_adapt_dl_before_fix', $e['row']->meta_key . '|' . $e['row']->meta_value );
+					update_post_meta( (int) $e['row']->post_id, $e['row']->meta_key, $e['file'] );
+				}
+			}
+			foreach ( array_keys( $fixable_posts ) as $pid ) {
+				adapt_relocate_gated_downloads( $pid );
+				clean_post_cache( $pid );
+			}
+			echo '<div class="notice notice-success"><p><strong>Done.</strong> Processed ' . count( $fixable_posts ) . ' item(s). Reload this page to see what is left.</p></div></div>';
+			return;
+		}
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed.</p></div>';
+	}
+
+	echo '<table class="widefat striped"><tr><th>ID</th><th>Title</th><th>Field</th><th>Current value</th><th>Status</th><th>File found</th></tr>';
+	foreach ( $rows as $e ) {
+		$r = $e['row'];
+		echo '<tr><td><a href="' . esc_url( get_edit_post_link( $r->post_id ) ) . '">' . (int) $r->post_id . '</a></td><td>' . esc_html( get_the_title( $r->post_id ) ) . '</td><td><code>' . esc_html( $r->meta_key ) . '</code></td><td><code>' . esc_html( $r->meta_value ) . '</code></td><td>' . esc_html( $e['status'] ) . '</td><td><code>' . esc_html( $e['file'] ) . '</code></td></tr>';
+	}
+	echo '</table>';
+
+	if ( $fixable_posts ) {
+		echo '<form method="post">';
+		wp_nonce_field( 'adapt_dlfix', 'adapt_dlfix_nonce' );
+		echo '<p><label><input type="checkbox" name="adapt_dlfix_confirm" value="1" required> I understand this points media-page links at their file and moves the files for ' . count( $fixable_posts ) . ' item(s) into protected-reports on THIS site. Previous values are kept in _adapt_dl_before_fix.</label></p>';
+		submit_button( 'Fix ' . count( $fixable_posts ) . ' item(s)' );
+		echo '</form>';
+	}
+	echo '</div>';
+}
