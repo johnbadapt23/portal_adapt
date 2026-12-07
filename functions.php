@@ -4930,8 +4930,10 @@ function adapt_pc_redirects_audit_page() {
  * reports) all use
  * executive-leadership-strategy/data-insights/government-leaders-investment-priorities-and-metrics-for-initiatives-breakdown-by-organisational-size.
  *
- * This page lists every such group so the fix can be checked before
- * anything is changed. It makes no writes of any kind.
+ * This page lists every such group and a fix plan, so the fix can be
+ * checked before anything is changed. It only writes when the confirmed
+ * fix form at the bottom is submitted (see
+ * adapt_duplicate_permalinks_fix_section()).
  */
 add_action( 'admin_menu', function () {
 	add_management_page(
@@ -4949,7 +4951,7 @@ function adapt_duplicate_permalinks_audit_page() {
 	}
 	global $wpdb;
 
-	echo '<div class="wrap"><h1>Duplicate custom permalinks (temporary, read-only)</h1>';
+	echo '<div class="wrap"><h1>Duplicate custom permalinks (temporary)</h1>';
 
 	// Which meta keys Permalinks Customizer uses on this site.
 	$keys = $wpdb->get_results(
@@ -5029,5 +5031,154 @@ function adapt_duplicate_permalinks_audit_page() {
 			$first = false;
 		}
 	}
-	echo '</table></div>';
+	echo '</table>';
+
+	adapt_duplicate_permalinks_fix_section( $groups, $meta_key );
+
+	echo '</div>';
+}
+
+/**
+ * Build the de-duplication plan for the shared custom permalinks found by
+ * adapt_duplicate_permalinks_audit_page(). Only groups with more than one
+ * distinct item are real clashes (many groups are one item that simply has
+ * the same meta row stored twice, which is harmless). In each real clash
+ * the item whose own slug matches the shared address keeps it, or the
+ * oldest item if none match. Every other plain post gets the address
+ * Permalinks Customizer's own post pattern would give it
+ * (url-topic / filter-types / slug), using its own terms. Other post types
+ * (speaker and consultant profiles that share a person's name) are listed
+ * but left alone.
+ *
+ * @return array[] One entry per item that is not the keeper.
+ */
+function adapt_duplicate_permalinks_plan( $groups, $meta_key ) {
+	global $wpdb;
+
+	$taken = [];
+	foreach ( $wpdb->get_results( $wpdb->prepare( "SELECT post_id, TRIM( BOTH '/' FROM meta_value ) AS v FROM {$wpdb->postmeta} WHERE meta_key = %s AND meta_value <> ''", $meta_key ) ) as $row ) {
+		$taken[ $row->v ][ (int) $row->post_id ] = true;
+	}
+
+	$first_term_slug = function ( $post_id, $taxonomy ) {
+		$terms = wp_get_object_terms( $post_id, $taxonomy, [ 'orderby' => 'name', 'order' => 'ASC' ] );
+		if ( is_wp_error( $terms ) || empty( $terms ) ) {
+			return '';
+		}
+		return $terms[0]->slug;
+	};
+
+	$plan     = [];
+	$proposed = [];
+	foreach ( $groups as $g ) {
+		$ids = array_values( array_unique( array_map( 'intval', explode( ',', $g->ids ) ) ) );
+		if ( count( $ids ) < 2 ) {
+			continue; // same item stored twice - not a real clash.
+		}
+		$last  = basename( $g->link );
+		$parts = explode( '/', $g->link );
+		$owner = null;
+		foreach ( $ids as $id ) {
+			if ( get_post_field( 'post_name', $id ) === $last ) {
+				$owner = $id;
+				break;
+			}
+		}
+		if ( null === $owner ) {
+			$owner = $ids[0]; // GROUP_CONCAT is ordered by post_date, so this is the oldest.
+		}
+		foreach ( $ids as $id ) {
+			if ( $id === $owner ) {
+				continue;
+			}
+			$entry = [
+				'id'     => $id,
+				'title'  => get_the_title( $id ),
+				'type'   => get_post_type( $id ),
+				'from'   => $g->link,
+				'to'     => '',
+				'status' => 'ok',
+				'raw'    => (string) get_post_meta( $id, $meta_key, true ),
+			];
+			if ( 'post' !== $entry['type'] ) {
+				$entry['status'] = 'left alone (not a post)';
+				$plan[]          = $entry;
+				continue;
+			}
+			$topic = $first_term_slug( $id, 'url-topic' );
+			$type  = $first_term_slug( $id, 'filter-types' );
+			if ( '' === $topic && count( $parts ) >= 3 ) {
+				$topic = $parts[0];
+			}
+			if ( '' === $type && count( $parts ) >= 3 ) {
+				$type = $parts[1];
+			}
+			$slug = get_post_field( 'post_name', $id );
+			if ( '' === $topic || '' === $type || '' === $slug ) {
+				$entry['status'] = 'skipped (missing topic, type or slug)';
+				$plan[]          = $entry;
+				continue;
+			}
+			$to          = $topic . '/' . $type . '/' . $slug;
+			$entry['to'] = $to;
+			$others      = isset( $taken[ $to ] ) ? array_diff_key( $taken[ $to ], [ $id => true ] ) : [];
+			if ( $others || isset( $proposed[ $to ] ) ) {
+				$entry['status'] = 'skipped (address already used)';
+			} else {
+				$proposed[ $to ] = $id;
+			}
+			$plan[] = $entry;
+		}
+	}
+	return $plan;
+}
+
+/**
+ * Show the de-duplication plan and, on a confirmed POST, apply it.
+ *
+ * The change list is rebuilt fresh in this request (never read from the
+ * form), each changed item's previous value is kept in the
+ * _adapt_pc_before_dedupe meta so it can be put back, and nothing is
+ * deleted.
+ */
+function adapt_duplicate_permalinks_fix_section( $groups, $meta_key ) {
+	$plan = adapt_duplicate_permalinks_plan( $groups, $meta_key );
+	$ok   = array_filter( $plan, function ( $e ) {
+		return 'ok' === $e['status'];
+	} );
+
+	echo '<h2>Fix plan</h2>';
+	echo '<p>' . count( $plan ) . ' items in real clashes are not the keeper. <strong>' . count( $ok ) . '</strong> can be given their own address now; the rest are listed with the reason they are left alone.</p>';
+
+	if ( isset( $_POST['adapt_dedupe_nonce'] ) ) {
+		if ( wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_dedupe_nonce'] ) ), 'adapt_dedupe_permalinks' ) && ! empty( $_POST['adapt_dedupe_confirm'] ) ) {
+			$done = 0;
+			foreach ( $ok as $e ) {
+				if ( '' === get_post_meta( $e['id'], '_adapt_pc_before_dedupe', true ) ) {
+					add_post_meta( $e['id'], '_adapt_pc_before_dedupe', $e['raw'], true );
+				}
+				$slash = ( '/' === substr( $e['raw'], -1 ) ) ? '/' : '';
+				update_post_meta( $e['id'], $meta_key, $e['to'] . $slash );
+				clean_post_cache( $e['id'] );
+				++$done;
+			}
+			echo '<div class="notice notice-success"><p><strong>Done.</strong> Gave ' . (int) $done . ' item(s) their own address. Previous values are saved in _adapt_pc_before_dedupe. Reload this page to see what is left.</p></div>';
+			return;
+		}
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed.</p></div>';
+	}
+
+	echo '<table class="widefat striped"><tr><th>ID</th><th>Type</th><th>Title</th><th>Shared address now</th><th>New address</th><th>Status</th></tr>';
+	foreach ( $plan as $e ) {
+		echo '<tr><td><a href="' . esc_url( get_edit_post_link( $e['id'] ) ) . '">' . (int) $e['id'] . '</a></td><td>' . esc_html( $e['type'] ) . '</td><td>' . esc_html( $e['title'] ) . '</td><td><code>' . esc_html( $e['from'] ) . '</code></td><td><code>' . esc_html( $e['to'] ) . '</code></td><td>' . esc_html( $e['status'] ) . '</td></tr>';
+	}
+	echo '</table>';
+
+	if ( $ok ) {
+		echo '<form method="post">';
+		wp_nonce_field( 'adapt_dedupe_permalinks', 'adapt_dedupe_nonce' );
+		echo '<p><label><input type="checkbox" name="adapt_dedupe_confirm" value="1" required> I understand this changes the custom permalink of ' . count( $ok ) . ' item(s) on THIS site. Previous values are kept and nothing is deleted.</label></p>';
+		submit_button( 'Give these ' . count( $ok ) . ' items their own address' );
+		echo '</form>';
+	}
 }
