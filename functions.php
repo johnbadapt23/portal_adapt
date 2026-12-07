@@ -5286,3 +5286,53 @@ function adapt_duplicate_permalinks_fix_section( $groups, $meta_key ) {
 		echo '</form>';
 	}
 }
+
+/**
+ * Explicit 301s for old portal addresses (portal audit 2026-11-27, point 1).
+ *
+ * After the redirect clean-up and the duplicate permalink fix on staging
+ * (7 Dec 2026), these old addresses from the audit's broken-link list still
+ * landed on the wrong report or a 404, but each has a confirmed live match:
+ * the current item's title and slug match the old address exactly, and the
+ * target answers at its own address. Runs on init, before Permalinks
+ * Customizer's own redirects, so a wrong row in that plugin's table can't
+ * send these anywhere else. Exact path match only.
+ */
+function adapt_audit_redirect_map() {
+	return [
+		'applications/data-analysis/expert-presentations/embracing-the-4-pathways-to-transformation' => 'technology-modernisation/edge-presentations/embracing-the-4-pathways-to-transformation-2',
+		'applications/data-analysis/workshop-recordings/know-your-customer-the-chief-digital-officer-chief-data-officer' => 'technology-modernisation/analyst-market-briefings/know-your-customer-the-chief-digital-officer-chief-data-officer',
+		'applications/top-emerging-technologies/case-studies/case-study-how-carsales-is-using-ai-to-evolve-the-customer-buying-journey-and-corner-a-global-market' => 'technology-modernisation/case-studies/case-study-how-carsales-is-using-ai-to-evolve-the-customer-buying-journey-and-corner-a-global-market',
+		'data-ai/culture-literacy/data-insights/the-importance-of-data-driven-mindsets-amongst-executive-leadership' => 'ai-innovation/market-narratives/the-importance-of-data-driven-mindsets-amongst-executive-leadership-2',
+		'data-ai/data-storage-management-and-governance/case-studies/case-study-how-to-become-insights-driven' => 'data-platforms-strategy/case-studies/case-study-how-to-become-insights-driven',
+		'digital-transformation/digital-workplace/case-studies/how-northern-beaches-council-is-hitting-esg-goals-and-building-a-resilient-and-trustworthy-community' => 'technology-modernisation/case-studies/how-northern-beaches-council-is-hitting-esg-goals-and-building-a-resilient-and-trustworthy-community',
+		'digital-transformation/strategies-processes/workshop-recordings/know-your-customer-what-are-local-cios-prioritising-in-2024' => 'technology-modernisation/analyst-market-briefings/know-your-customer-what-are-local-cios-prioritising-in-2024',
+		'finance/relationships/case-studies/use-connected-evolutionary-business-value-mapping-to-improve-it-prioritisation' => 'finance-transformation/case-studies/use-connected-evolutionary-business-value-mapping-to-improve-it-prioritisation',
+		'finance/strategies-processes/market-trend-reports/how-can-australian-cfos-enable-modernisation-and-lead-business-change-in-2023-2' => 'finance-transformation/market-trend-reports/how-can-australian-cfos-enable-modernisation-and-lead-business-change-in-2023',
+		'finance/strategies-processes/workshop-recordings/know-your-customer-how-to-influence-the-cfo-for-sales-and-marketing-leaders' => 'finance-transformation/analyst-market-briefings/know-your-customer-how-to-influence-the-cfo-for-sales-and-marketing-leaders',
+		'security/strategies-processes/expert-presentations/competing-on-experience-the-journey-to-frictionless-security' => 'security-risk/edge-presentations/competing-on-experience-the-journey-to-frictionless-security-2',
+		'security/strategies-processes/workshop-recordings/know-your-customer-2024-a-nz-security-ciso-insights' => 'security-risk/analyst-market-briefings/know-your-customer-2024-a-nz-security-ciso-insights',
+		'strategic-business-initiatives/top-10-strategic-priorities/community-interviews/former-cia-ciso-william-macmillan-warns-australian-organisations-not-to-delay-cyber-essentials' => 'executive-leadership-strategy/community-interviews/former-cia-ciso-william-macmillan-warns-australian-organisations-not-to-delay-cyber-essentials',
+		'strategic-business-initiatives/top-10-strategic-priorities/community-interviews/maybe-only-the-occasional-exceptional-ai-project-needs-to-work-out-evolved-ais-dr-michael-kollo' => 'executive-leadership-strategy/community-interviews/maybe-only-the-occasional-exceptional-ai-project-needs-to-work-out-evolved-ais-dr-michael-kollo',
+		'strategic-business-initiatives/top-10-strategic-priorities/expert-presentations/mit-research-why-top-performing-companies-focus-on-customer-domains-not-industries' => 'executive-leadership-strategy/edge-presentations/mit-research-why-top-performing-companies-focus-on-customer-domains-not-industries-mit-research-why-top-performing-companies-focus-on-customer-domains-not-industries',
+		'strategic-business-initiatives/top-10-strategic-priorities/gtm-insights/ai-hype-leading-to-unfufilled-promises-and-low-returns-but-were-still-in-the-early-stages-david-heacock' => 'executive-leadership-strategy/gtm-insights/ai-hype-leading-to-unfufilled-promises-and-low-returns-but-were-still-in-the-early-stages-david-heacock',
+	];
+}
+
+function adapt_apply_audit_redirect_map() {
+	if ( is_admin() || wp_doing_ajax() || 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+		return;
+	}
+	$path = wp_parse_url( (string) ( $_SERVER['REQUEST_URI'] ?? '' ), PHP_URL_PATH );
+	if ( ! $path ) {
+		return;
+	}
+	$key = strtolower( trim( rawurldecode( $path ), '/' ) );
+	$map = adapt_audit_redirect_map();
+	if ( ! isset( $map[ $key ] ) ) {
+		return;
+	}
+	wp_safe_redirect( home_url( '/' . $map[ $key ] ), 301, 'ADAPT audit map' );
+	exit;
+}
+add_action( 'init', 'adapt_apply_audit_redirect_map', 1 );
