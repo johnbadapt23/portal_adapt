@@ -4787,11 +4787,30 @@ function adapt_pc_redirects_audit_page() {
 	$contra_count = 0;
 	$broken_rows  = [];
 	$cycle_rows   = [];
-	$flag_ids     = []; // row id => 'contradiction' | 'cycle' | 'broken'. A row gets exactly one reason, checked in that priority order, so the counts below stay disjoint and sum to $enabled_count.
+	$shadow_count = 0;
+	$shadow_rows  = [];
+	$flag_ids     = []; // row id => 'shadow' | 'contradiction' | 'cycle' | 'broken'. A row gets exactly one reason, checked in that priority order, so the counts below stay disjoint and sum to $enabled_count.
 	foreach ( $enabled_rows as $r ) {
 		$id   = $r['id'];
 		$from = $r['from'];
 		$to   = $r['to'];
+
+		// 2026-12-07: a row whose "from" is itself a currently live
+		// item's own address hijacks that live item - Permalinks
+		// Customizer redirects the request before WordPress can serve the
+		// page that really lives there. Example (audit S-12): the
+		// published Cloud, Compute & FinOps Maturity page was being sent
+		// to the Digital CX and EX benchmark by one of these rows. A live
+		// page should always answer at its own address, so these are
+		// flagged first.
+		if ( isset( $live_paths[ $from ] ) ) {
+			++$shadow_count;
+			$flag_ids[ $id ] = 'shadow';
+			if ( count( $shadow_rows ) < 60 ) {
+				$shadow_rows[] = $from . ' -> ' . $to . ' [from is a live item\'s own address]';
+			}
+			continue;
+		}
 
 		// Contradictory on its own terms: some other enabled row points
 		// the reverse direction. Checked first since it's unambiguous.
@@ -4844,9 +4863,11 @@ function adapt_pc_redirects_audit_page() {
 	echo '<li>Chains landing somewhere that is NOT currently live: ' . esc_html( $broken ) . '</li>';
 	echo '<li>Chains that loop (A eventually leads back to something already visited): ' . esc_html( $cycles ) . '</li>';
 	echo '<li>Directly contradictory pairs (A -> B and B -> A both enabled): ' . esc_html( count( $contradictions ) ) . ' (' . esc_html( $contra_count ) . ' individual row(s))</li>';
-	echo '<li><strong>Total rows flagged to disable - broken + looping + contradictory, deduplicated: ' . esc_html( count( $flag_ids ) ) . '</strong></li>';
+	echo '<li>Rows that redirect away from a currently live item\'s own address (hijacking that page): ' . esc_html( $shadow_count ) . '</li>';
+	echo '<li><strong>Total rows flagged to disable - hijacking + broken + looping + contradictory, deduplicated: ' . esc_html( count( $flag_ids ) ) . '</strong></li>';
 	echo '</ul>';
 
+	echo '<h3>Sample: rows hijacking a live address (up to 60)</h3><pre>' . esc_html( implode( "\n", $shadow_rows ) ) . '</pre>';
 	echo '<h3>Sample: broken-terminus chains (up to 60)</h3><pre>' . esc_html( implode( "\n", $broken_rows ) ) . '</pre>';
 	echo '<h3>Sample: cyclical chains (up to 40)</h3><pre>' . esc_html( implode( "\n", $cycle_rows ) ) . '</pre>';
 	echo '<h3>Contradictory pairs (all, capped at 200 shown)</h3><pre>' . esc_html( implode( "\n", array_slice( array_keys( $contradictions ), 0, 200 ) ) ) . '</pre>';
@@ -4893,4 +4914,120 @@ function adapt_pc_redirects_audit_page() {
 	}
 
 	echo '</div>';
+}
+
+/**
+ * Temporary, read-only admin report: published items that share one
+ * Permalinks Customizer custom permalink (portal audit 2026-11-27, point 1).
+ *
+ * Re-testing the audit's 602 broken portal links on staging (7 Dec 2026)
+ * found a second root cause behind the "redirects to a wrong, unrelated
+ * page" rows: several published items hold the exact same custom permalink
+ * in Permalinks Customizer's post meta, most likely because the posts were
+ * duplicated from one another and the duplicate copied that meta. Only one
+ * of them can answer that address, so links to the others land on the
+ * wrong item. Example: posts 45749, 51536 and 52584 (three different
+ * reports) all use
+ * executive-leadership-strategy/data-insights/government-leaders-investment-priorities-and-metrics-for-initiatives-breakdown-by-organisational-size.
+ *
+ * This page lists every such group so the fix can be checked before
+ * anything is changed. It makes no writes of any kind.
+ */
+add_action( 'admin_menu', function () {
+	add_management_page(
+		'Duplicate Permalinks Audit (temp)',
+		'Duplicate Permalinks Audit (temp)',
+		'manage_options',
+		'adapt-duplicate-permalinks-audit',
+		'adapt_duplicate_permalinks_audit_page'
+	);
+} );
+
+function adapt_duplicate_permalinks_audit_page() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	global $wpdb;
+
+	echo '<div class="wrap"><h1>Duplicate custom permalinks (temporary, read-only)</h1>';
+
+	// Which meta keys Permalinks Customizer uses on this site.
+	$keys = $wpdb->get_results(
+		"SELECT meta_key, COUNT(*) AS n FROM {$wpdb->postmeta} WHERE meta_key LIKE '%permalink%' GROUP BY meta_key ORDER BY n DESC"
+	);
+	echo '<h2>Permalink-related meta keys</h2><table class="widefat striped"><tr><th>Meta key</th><th>Rows</th></tr>';
+	foreach ( $keys as $k ) {
+		echo '<tr><td>' . esc_html( $k->meta_key ) . '</td><td>' . esc_html( $k->n ) . '</td></tr>';
+	}
+	echo '</table>';
+
+	$structure = get_option( 'permalink_structure' );
+	$pc_opts   = $wpdb->get_results( "SELECT option_name, LEFT(option_value, 200) AS v FROM {$wpdb->options} WHERE option_name LIKE 'permalinks_customizer%' OR option_name LIKE 'permalink_customizer%'" );
+	echo '<h2>Settings</h2><p>permalink_structure: <code>' . esc_html( $structure ) . '</code></p><table class="widefat striped"><tr><th>Option</th><th>Value (first 200 chars)</th></tr>';
+	foreach ( $pc_opts as $o ) {
+		echo '<tr><td>' . esc_html( $o->option_name ) . '</td><td><code>' . esc_html( $o->v ) . '</code></td></tr>';
+	}
+	echo '</table>';
+
+	$meta_key = 'permalink_customizer';
+	$groups   = $wpdb->get_results(
+		$wpdb->prepare(
+			"SELECT TRIM( BOTH '/' FROM pm.meta_value ) AS link, GROUP_CONCAT( p.ID ORDER BY p.post_date ASC ) AS ids, COUNT(*) AS n
+			FROM {$wpdb->postmeta} pm
+			JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+			WHERE pm.meta_key = %s AND p.post_status = 'publish' AND pm.meta_value <> ''
+			GROUP BY TRIM( BOTH '/' FROM pm.meta_value )
+			HAVING n > 1
+			ORDER BY n DESC",
+			$meta_key
+		)
+	);
+
+	$affected = 0;
+	foreach ( $groups as $g ) {
+		$affected += (int) $g->n;
+	}
+	echo '<h2>Shared custom permalinks</h2>';
+	echo '<p><strong>' . count( $groups ) . '</strong> addresses are shared by <strong>' . (int) $affected . '</strong> published items (meta key <code>' . esc_html( $meta_key ) . '</code>).</p>';
+	echo '<p>"Keeps address" is the item whose own slug matches the shared address, or the oldest item if none match. "Proposed address" for the others keeps the same folders and swaps in the item\'s own slug; "clash" means that proposed address is already used by something else.</p>';
+
+	$all_links = array_flip( array_map( 'strval', $wpdb->get_col( $wpdb->prepare( "SELECT TRIM( BOTH '/' FROM meta_value ) FROM {$wpdb->postmeta} WHERE meta_key = %s", $meta_key ) ) ) );
+
+	echo '<table class="widefat striped"><tr><th>Shared address</th><th>ID</th><th>Type</th><th>Title</th><th>Own slug</th><th>Published</th><th>Keeps address?</th><th>Proposed address</th></tr>';
+	foreach ( $groups as $g ) {
+		$ids   = array_map( 'intval', explode( ',', $g->ids ) );
+		$last  = basename( $g->link );
+		$dir   = trim( dirname( $g->link ), './' );
+		$owner = null;
+		foreach ( $ids as $id ) {
+			if ( get_post_field( 'post_name', $id ) === $last ) {
+				$owner = $id;
+				break;
+			}
+		}
+		if ( null === $owner ) {
+			$owner = $ids[0];
+		}
+		$first = true;
+		foreach ( $ids as $id ) {
+			$slug     = get_post_field( 'post_name', $id );
+			$proposed = '';
+			if ( $id !== $owner ) {
+				$proposed = ( $dir ? $dir . '/' : '' ) . $slug;
+				$proposed = esc_html( $proposed . '/' ) . ( isset( $all_links[ $proposed ] ) ? ' <strong style="color:#b32d2e">clash</strong>' : '' );
+			}
+			echo '<tr>';
+			echo '<td>' . ( $first ? '<code>' . esc_html( $g->link ) . '</code> (' . (int) $g->n . ')' : '' ) . '</td>';
+			echo '<td><a href="' . esc_url( get_edit_post_link( $id ) ) . '">' . (int) $id . '</a></td>';
+			echo '<td>' . esc_html( get_post_type( $id ) ) . '</td>';
+			echo '<td>' . esc_html( get_the_title( $id ) ) . '</td>';
+			echo '<td><code>' . esc_html( $slug ) . '</code></td>';
+			echo '<td>' . esc_html( get_the_date( 'Y-m-d', $id ) ) . '</td>';
+			echo '<td>' . ( $id === $owner ? 'Yes' : '' ) . '</td>';
+			echo '<td>' . ( $proposed ? '<code>' . $proposed . '</code>' : '' ) . '</td>';
+			echo '</tr>';
+			$first = false;
+		}
+	}
+	echo '</table></div>';
 }
