@@ -5471,3 +5471,143 @@ function adapt_download_links_audit_page() {
 	}
 	echo '</div>';
 }
+
+/**
+ * Temporary admin tool: replace dead external links found by the portal
+ * audit (2026-11-27, point 2) with a current source.
+ *
+ * Each entry below is a dead link from the audit's Platform issues tab
+ * and a replacement checked live on 7 Dec 2026 (mostly the same article at
+ * its new home, e.g. CRN Australia is now techpartner.news). The audit
+ * truncated some long addresses, so most entries match on the start of the
+ * address. Links with no current source are not in this list - removing
+ * them is left to ADAPT.
+ *
+ * The page previews every match in published post content and in plain
+ * (non-serialised) custom fields. A confirmed POST swaps the href only,
+ * writing directly so no other save hooks run, and records each change in
+ * the _adapt_linkfix_log meta so it can be reversed.
+ */
+function adapt_audit_link_replacements() {
+	return [
+		// [ regex for the old href, replacement URL, audit IDs ].
+		[ '#^https?://(www\.)?crn\.com\.au/news/brisbanes-max-kelsen-secures-data-platform-trial-with-peter-ma#i', 'https://www.techpartner.news/news/brisbanes-max-kelsen-secures-data-platform-trial-with-peter-maccallum-cancer-centre-587740', 'P-0682' ],
+		[ '#^https?://(www\.)?crn\.com\.au/feature/carsales-uses-ai-amazon-web-services-to-drive-innovation-48#i', 'https://www.techpartner.news/feature/carsales-uses-ai-amazon-web-services-to-drive-innovation-487036', 'P-0708' ],
+		[ '#^https?://assets\.kpmg\.com/content/dam/kpmg/au/pdf/2025/trust-in-ai-global-insights-2025-full#i', 'https://kpmg.com/au/en/insights/artificial-intelligence-ai/trust-in-ai-global-insights-2025.html', 'P-0683' ],
+		[ '#^https?://(www\.)?imasons\.org/geekism/a-new-methodology/?$#i', 'https://www.datacenterknowledge.com/business/why-ebay-s-digital-service-efficiency-changes-the-game', 'P-0686, P-0691, P-0700, P-0711' ],
+		[ '#^https?://(www\.)?allens\.com\.au/globalassets/pdfs/insights/data-privacy/data-retention-and-destr#i', 'https://allens.com.au/insights-news/insights/2023/04/designing-and-implementing-a-data-retention-and-destruction-program-updates-in-2023', 'P-0698, P-0706' ],
+		[ '#^https?://(www\.)?legal500\.com/c/australia/data-protection/?$#i', 'https://www.legal500.com/c/australia/data-protection-and-cyber-security', 'P-0699' ],
+		[ '#^https?://(www\.)?skynews\.com\.au/business/tech-and-innovation/crowdstrike-president-michael-sent#i', 'https://aapnews.aap.com.au/news/it-outage-compensation-talk-inevitable-crowdstrike', 'P-0705' ],
+		[ '#^https?://(www\.)?airsgroup\.ai/artificial-intelligence-governance/?$#i', 'https://ai.wharton.upenn.edu/artificial-intelligence-risk-governance/', 'P-0707' ],
+	];
+}
+
+add_action( 'admin_menu', function () {
+	add_management_page(
+		'Audit Link Replacements (temp)',
+		'Audit Link Replacements (temp)',
+		'manage_options',
+		'adapt-audit-link-replacements',
+		'adapt_audit_link_replacements_page'
+	);
+} );
+
+/**
+ * Find every href in $text that matches one of the replacement rules.
+ *
+ * @return array[] [ old href, new href, audit IDs ].
+ */
+function adapt_audit_link_matches( $text ) {
+	$found = [];
+	if ( ! preg_match_all( '#href\s*=\s*(["\'])(https?://[^"\']+)\1#i', (string) $text, $m ) ) {
+		return $found;
+	}
+	foreach ( array_unique( $m[2] ) as $href ) {
+		foreach ( adapt_audit_link_replacements() as $rule ) {
+			if ( preg_match( $rule[0], html_entity_decode( $href ) ) ) {
+				$found[] = [ $href, $rule[1], $rule[2] ];
+				break;
+			}
+		}
+	}
+	return $found;
+}
+
+function adapt_audit_link_replacements_page() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	global $wpdb;
+	echo '<div class="wrap"><h1>Audit link replacements (temporary)</h1>';
+
+	$domains = [ 'crn.com.au', 'assets.kpmg.com', 'imasons.org', 'allens.com.au', 'legal500.com', 'skynews.com.au', 'airsgroup.ai' ];
+	$like    = implode( ' OR ', array_map( function ( $d ) use ( $wpdb ) {
+		return $wpdb->prepare( 'x LIKE %s', '%' . $wpdb->esc_like( $d ) . '%' );
+	}, $domains ) );
+
+	$targets = [];
+	$posts   = $wpdb->get_results( "SELECT ID, post_content FROM {$wpdb->posts} WHERE post_status = 'publish' AND post_type NOT IN ( 'revision', 'acf-field', 'acf-field-group' ) AND ( " . str_replace( 'x LIKE', 'post_content LIKE', $like ) . ' )' );
+	foreach ( $posts as $p ) {
+		$matches = adapt_audit_link_matches( $p->post_content );
+		if ( $matches ) {
+			$targets[] = [ 'kind' => 'content', 'id' => (int) $p->ID, 'meta_id' => 0, 'key' => 'post_content', 'text' => $p->post_content, 'matches' => $matches ];
+		}
+	}
+	$metas = $wpdb->get_results( "SELECT pm.meta_id, pm.post_id, pm.meta_key, pm.meta_value FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE p.post_status = 'publish' AND pm.meta_key NOT LIKE '\\_%' AND ( " . str_replace( 'x LIKE', 'pm.meta_value LIKE', $like ) . ' )' );
+	foreach ( $metas as $mrow ) {
+		if ( is_serialized( $mrow->meta_value ) ) {
+			continue;
+		}
+		$matches = adapt_audit_link_matches( $mrow->meta_value );
+		if ( $matches ) {
+			$targets[] = [ 'kind' => 'meta', 'id' => (int) $mrow->post_id, 'meta_id' => (int) $mrow->meta_id, 'key' => $mrow->meta_key, 'text' => $mrow->meta_value, 'matches' => $matches ];
+		}
+	}
+
+	$total = 0;
+	foreach ( $targets as $t ) {
+		$total += count( $t['matches'] );
+	}
+	echo '<p><strong>' . (int) $total . '</strong> dead links found in ' . count( $targets ) . ' field(s) across ' . count( array_unique( wp_list_pluck( $targets, 'id' ) ) ) . ' item(s).</p>';
+
+	if ( isset( $_POST['adapt_linkfix_nonce'] ) ) {
+		if ( wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_linkfix_nonce'] ) ), 'adapt_linkfix' ) && ! empty( $_POST['adapt_linkfix_confirm'] ) ) {
+			$done = 0;
+			foreach ( $targets as $t ) {
+				$new_text = $t['text'];
+				foreach ( $t['matches'] as $mt ) {
+					$new_text = str_replace( [ '"' . $mt[0] . '"', "'" . $mt[0] . "'" ], [ '"' . $mt[1] . '"', "'" . $mt[1] . "'" ], $new_text );
+					add_post_meta( $t['id'], '_adapt_linkfix_log', $t['key'] . '|' . $mt[0] . '|' . $mt[1] );
+					++$done;
+				}
+				if ( 'content' === $t['kind'] ) {
+					$wpdb->update( $wpdb->posts, [ 'post_content' => $new_text ], [ 'ID' => $t['id'] ] );
+				} else {
+					$wpdb->update( $wpdb->postmeta, [ 'meta_value' => $new_text ], [ 'meta_id' => $t['meta_id'] ] );
+					wp_cache_delete( $t['id'], 'post_meta' );
+				}
+				clean_post_cache( $t['id'] );
+			}
+			echo '<div class="notice notice-success"><p><strong>Done.</strong> Replaced ' . (int) $done . ' link(s). Each change is logged in _adapt_linkfix_log on its item.</p></div></div>';
+			return;
+		}
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed.</p></div>';
+	}
+
+	echo '<table class="widefat striped"><tr><th>ID</th><th>Title</th><th>Field</th><th>Dead link</th><th>Replacement</th><th>Audit</th></tr>';
+	foreach ( $targets as $t ) {
+		foreach ( $t['matches'] as $mt ) {
+			echo '<tr><td><a href="' . esc_url( get_edit_post_link( $t['id'] ) ) . '">' . (int) $t['id'] . '</a></td><td>' . esc_html( get_the_title( $t['id'] ) ) . '</td><td><code>' . esc_html( $t['key'] ) . '</code></td><td><code>' . esc_html( $mt[0] ) . '</code></td><td><code>' . esc_html( $mt[1] ) . '</code></td><td>' . esc_html( $mt[2] ) . '</td></tr>';
+		}
+	}
+	echo '</table>';
+
+	if ( $total ) {
+		echo '<form method="post">';
+		wp_nonce_field( 'adapt_linkfix', 'adapt_linkfix_nonce' );
+		echo '<p><label><input type="checkbox" name="adapt_linkfix_confirm" value="1" required> I understand this replaces ' . (int) $total . ' link(s) on THIS site. Each change is logged so it can be reversed.</label></p>';
+		submit_button( 'Replace ' . (int) $total . ' link(s)' );
+		echo '</form>';
+	}
+	echo '</div>';
+}
