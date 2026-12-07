@@ -5064,11 +5064,18 @@ function adapt_duplicate_permalinks_audit_page() {
 function adapt_leading_slash_permalinks_section( $meta_key ) {
 	global $wpdb;
 
+	// Only public, front-end post types. ACF field groups and other
+	// internal types also carry this meta with a leading slash, but it has
+	// no effect on any page, so they are left exactly as they are.
+	$public_types = get_post_types( [ 'public' => true ], 'names' );
+	unset( $public_types['attachment'] );
+	$type_list = "'" . implode( "','", array_map( 'esc_sql', array_values( $public_types ) ) ) . "'";
+
 	$rows = $wpdb->get_results(
 		$wpdb->prepare(
 			"SELECT pm.meta_id, pm.post_id, pm.meta_value FROM {$wpdb->postmeta} pm
 			JOIN {$wpdb->posts} p ON p.ID = pm.post_id
-			WHERE pm.meta_key = %s AND pm.meta_value LIKE %s AND p.post_status = 'publish'",
+			WHERE pm.meta_key = %s AND pm.meta_value LIKE %s AND p.post_status = 'publish' AND p.post_type IN ( {$type_list} )",
 			$meta_key,
 			$wpdb->esc_like( '/' ) . '%'
 		)
@@ -5080,7 +5087,7 @@ function adapt_leading_slash_permalinks_section( $meta_key ) {
 		$trimmed = ltrim( $r->meta_value, '/' );
 		$used_by = (int) $wpdb->get_var(
 			$wpdb->prepare(
-				"SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = %s AND post_id <> %d AND TRIM( BOTH '/' FROM meta_value ) = %s LIMIT 1",
+				"SELECT pm.post_id FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE pm.meta_key = %s AND pm.post_id <> %d AND p.post_status = 'publish' AND p.post_type IN ( {$type_list} ) AND TRIM( BOTH '/' FROM pm.meta_value ) = %s LIMIT 1",
 				$meta_key,
 				$r->post_id,
 				trim( $trimmed, '/' )
@@ -5151,7 +5158,9 @@ function adapt_duplicate_permalinks_plan( $groups, $meta_key ) {
 	global $wpdb;
 
 	$taken = [];
-	foreach ( $wpdb->get_results( $wpdb->prepare( "SELECT post_id, TRIM( BOTH '/' FROM meta_value ) AS v FROM {$wpdb->postmeta} WHERE meta_key = %s AND meta_value <> ''", $meta_key ) ) as $row ) {
+	// Published items only - revisions carry a copy of this meta too and
+	// would otherwise block an address that nothing live is using.
+	foreach ( $wpdb->get_results( $wpdb->prepare( "SELECT pm.post_id, TRIM( BOTH '/' FROM pm.meta_value ) AS v FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE pm.meta_key = %s AND pm.meta_value <> '' AND p.post_status = 'publish'", $meta_key ) ) as $row ) {
 		$taken[ $row->v ][ (int) $row->post_id ] = true;
 	}
 
