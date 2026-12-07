@@ -4403,7 +4403,17 @@ function adapt_redirect_old_slug_to_current_item() {
 		return; // no match, or an ambiguous one - leave the clean 404 alone.
 	}
 
-	wp_safe_redirect( get_permalink( $matches[0] ), 301 );
+	// Never redirect a request to its own address. 2026-12-07: two
+	// benchmark pages whose custom permalink was stored with a leading
+	// slash 404'd at their own address, and this fallback then sent them
+	// back to that same address in an endless loop.
+	$target      = get_permalink( $matches[0] );
+	$target_path = trim( (string) wp_parse_url( $target, PHP_URL_PATH ), '/' );
+	if ( '' === $target_path || trim( $path, '/' ) === $target_path || trim( $path, '/' ) === trim( preg_replace( '#/+#', '/', $target_path ), '/' ) ) {
+		return;
+	}
+
+	wp_safe_redirect( $target, 301 );
 	exit;
 }
 // Hooked on 'wp', not 'template_redirect'. A priority-1 template_redirect
@@ -5034,8 +5044,93 @@ function adapt_duplicate_permalinks_audit_page() {
 	echo '</table>';
 
 	adapt_duplicate_permalinks_fix_section( $groups, $meta_key );
+	adapt_leading_slash_permalinks_section( $meta_key );
 
 	echo '</div>';
+}
+
+/**
+ * Custom permalinks stored with a leading slash.
+ *
+ * Permalinks Customizer stores its addresses without a leading slash, and
+ * does not match a request against a value that has one, so the item 404s
+ * at its own address (and get_permalink() returns a double slash). Found
+ * 7 Dec 2026 on the Cloud, Compute and FinOps Maturity and IT Budget
+ * Allocation benchmark pages. This lists every published item affected
+ * and, on a confirmed POST, strips the leading slash, keeping the previous
+ * value in _adapt_pc_before_slashfix. Values whose trimmed form is already
+ * used by another item are skipped.
+ */
+function adapt_leading_slash_permalinks_section( $meta_key ) {
+	global $wpdb;
+
+	$rows = $wpdb->get_results(
+		$wpdb->prepare(
+			"SELECT pm.meta_id, pm.post_id, pm.meta_value FROM {$wpdb->postmeta} pm
+			JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+			WHERE pm.meta_key = %s AND pm.meta_value LIKE %s AND p.post_status = 'publish'",
+			$meta_key,
+			$wpdb->esc_like( '/' ) . '%'
+		)
+	);
+
+	$fixable = [];
+	$skipped = [];
+	foreach ( $rows as $r ) {
+		$trimmed = ltrim( $r->meta_value, '/' );
+		$used_by = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = %s AND post_id <> %d AND TRIM( BOTH '/' FROM meta_value ) = %s LIMIT 1",
+				$meta_key,
+				$r->post_id,
+				trim( $trimmed, '/' )
+			)
+		);
+		if ( '' === trim( $trimmed, '/' ) || $used_by ) {
+			$skipped[] = [ $r, $used_by ];
+		} else {
+			$fixable[] = [ $r, $trimmed ];
+		}
+	}
+
+	echo '<h2>Custom permalinks stored with a leading slash</h2>';
+	echo '<p>' . count( $rows ) . ' published meta rows start with a slash. <strong>' . count( $fixable ) . '</strong> can be fixed; ' . count( $skipped ) . ' are skipped because the fixed address is already used by another item.</p>';
+
+	if ( isset( $_POST['adapt_slashfix_nonce'] ) ) {
+		if ( wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_slashfix_nonce'] ) ), 'adapt_slashfix_permalinks' ) && ! empty( $_POST['adapt_slashfix_confirm'] ) ) {
+			$done = 0;
+			foreach ( $fixable as $f ) {
+				list( $r, $trimmed ) = $f;
+				add_post_meta( (int) $r->post_id, '_adapt_pc_before_slashfix', $r->meta_value );
+				$wpdb->update( $wpdb->postmeta, [ 'meta_value' => $trimmed ], [ 'meta_id' => (int) $r->meta_id ] );
+				wp_cache_delete( (int) $r->post_id, 'post_meta' );
+				clean_post_cache( (int) $r->post_id );
+				++$done;
+			}
+			echo '<div class="notice notice-success"><p><strong>Done.</strong> Removed the leading slash from ' . (int) $done . ' row(s). Previous values are saved in _adapt_pc_before_slashfix.</p></div>';
+			return;
+		}
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed.</p></div>';
+	}
+
+	echo '<table class="widefat striped"><tr><th>ID</th><th>Type</th><th>Title</th><th>Stored value</th><th>Status</th></tr>';
+	foreach ( array_slice( $fixable, 0, 200 ) as $f ) {
+		$r = $f[0];
+		echo '<tr><td>' . (int) $r->post_id . '</td><td>' . esc_html( get_post_type( $r->post_id ) ) . '</td><td>' . esc_html( get_the_title( $r->post_id ) ) . '</td><td><code>' . esc_html( $r->meta_value ) . '</code></td><td>fixable</td></tr>';
+	}
+	foreach ( $skipped as $sk ) {
+		$r = $sk[0];
+		echo '<tr><td>' . (int) $r->post_id . '</td><td>' . esc_html( get_post_type( $r->post_id ) ) . '</td><td>' . esc_html( get_the_title( $r->post_id ) ) . '</td><td><code>' . esc_html( $r->meta_value ) . '</code></td><td>skipped, used by ' . (int) $sk[1] . '</td></tr>';
+	}
+	echo '</table>';
+
+	if ( $fixable ) {
+		echo '<form method="post">';
+		wp_nonce_field( 'adapt_slashfix_permalinks', 'adapt_slashfix_nonce' );
+		echo '<p><label><input type="checkbox" name="adapt_slashfix_confirm" value="1" required> I understand this removes the leading slash from ' . count( $fixable ) . ' stored permalink(s) on THIS site. Previous values are kept.</label></p>';
+		submit_button( 'Remove the leading slash from ' . count( $fixable ) . ' permalink(s)' );
+		echo '</form>';
+	}
 }
 
 /**
