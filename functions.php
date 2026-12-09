@@ -5389,8 +5389,24 @@ function adapt_download_links_audit_rows() {
 		if ( false !== strpos( $value, '/wp-content/uploads/' ) ) {
 			$upload_dir = wp_get_upload_dir();
 			$src        = adapt_resolve_upload_path_from_url( $value, $upload_dir );
-			$entry['status'] = ( $src && file_exists( $src ) ) ? 'public file' : 'file missing';
-			$out[]           = $entry;
+			if ( $src && file_exists( $src ) ) {
+				$entry['status'] = 'public file';
+			} else {
+				// The file may already have been moved into protected-reports by
+				// another field or post that pointed at the same upload, leaving
+				// this field with the old address. Repoint it when the moved copy
+				// is there.
+				$entry['status'] = 'file missing';
+				$basename        = $src ? basename( $src ) : '';
+				foreach ( $basename ? [ $basename, (int) $r->post_id . '_' . $basename ] : [] as $candidate ) {
+					if ( file_exists( $upload_dir['basedir'] . '/protected-reports/' . $candidate ) ) {
+						$entry['status'] = 'moved';
+						$entry['file']   = $upload_dir['baseurl'] . '/protected-reports/' . $candidate;
+						break;
+					}
+				}
+			}
+			$out[] = $entry;
 			continue;
 		}
 		if ( 0 !== strpos( $value, $home ) ) {
@@ -5428,11 +5444,11 @@ function adapt_download_links_audit_page() {
 	foreach ( $counts as $k => $v ) {
 		echo esc_html( $k ) . ': <strong>' . (int) $v . '</strong>. ';
 	}
-	echo '</p><p><strong>media page</strong> = points at a media library page whose file exists (fixable). <strong>public file</strong> = a real file still in public uploads (fixable by relocating). <strong>file missing</strong> / <strong>not a file</strong> = needs the report file re-uploaded.</p>';
+	echo '</p><p><strong>media page</strong> = points at a media library page whose file exists (fixable). <strong>public file</strong> = a real file still in public uploads (fixable by relocating). <strong>moved</strong> = the file is already in protected-reports but this field still has the old address (fixable by repointing). <strong>file missing</strong> / <strong>not a file</strong> = needs the report file re-uploaded.</p>';
 
 	$fixable_posts = [];
 	foreach ( $rows as $e ) {
-		if ( in_array( $e['status'], [ 'media page', 'public file' ], true ) ) {
+		if ( in_array( $e['status'], [ 'media page', 'public file', 'moved' ], true ) ) {
 			$fixable_posts[ (int) $e['row']->post_id ] = true;
 		}
 	}
@@ -5440,9 +5456,9 @@ function adapt_download_links_audit_page() {
 	if ( isset( $_POST['adapt_dlfix_nonce'] ) ) {
 		if ( wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_dlfix_nonce'] ) ), 'adapt_dlfix' ) && ! empty( $_POST['adapt_dlfix_confirm'] ) ) {
 			foreach ( $rows as $e ) {
-				if ( 'media page' === $e['status'] ) {
-					add_post_meta( (int) $e['row']->post_id, '_adapt_dl_before_fix', $e['row']->meta_key . '|' . $e['row']->meta_value );
-					update_post_meta( (int) $e['row']->post_id, $e['row']->meta_key, $e['file'] );
+				if ( in_array( $e['status'], [ 'media page', 'moved' ], true ) ) {
+					add_post_meta( (int) $e['row']->post_id, '_adapt_dl_before_fix', wp_slash( $e['row']->meta_key . '|' . $e['row']->meta_value ) );
+					update_post_meta( (int) $e['row']->post_id, $e['row']->meta_key, wp_slash( $e['file'] ) );
 				}
 			}
 			foreach ( array_keys( $fixable_posts ) as $pid ) {
@@ -5465,11 +5481,74 @@ function adapt_download_links_audit_page() {
 	if ( $fixable_posts ) {
 		echo '<form method="post">';
 		wp_nonce_field( 'adapt_dlfix', 'adapt_dlfix_nonce' );
-		echo '<p><label><input type="checkbox" name="adapt_dlfix_confirm" value="1" required> I understand this points media-page links at their file and moves the files for ' . count( $fixable_posts ) . ' item(s) into protected-reports on THIS site. Previous values are kept in _adapt_dl_before_fix.</label></p>';
+		echo '<p><label><input type="checkbox" name="adapt_dlfix_confirm" value="1" required> I understand this points media-page and moved links at their file and moves the files for ' . count( $fixable_posts ) . ' item(s) into protected-reports on THIS site. Previous values are kept in _adapt_dl_before_fix.</label></p>';
 		submit_button( 'Fix ' . count( $fixable_posts ) . ' item(s)' );
 		echo '</form>';
 	}
+	adapt_hidden_download_section();
 	echo '</div>';
+}
+
+/**
+ * Hidden downloads (audit P-0608). Some posts still carry post_layout_type =
+ * slide-layout from an older field setup. The edit screen no longer shows
+ * that field or the slide preview module, so editors attach the report to
+ * preview_module, but single-post.php still renders the empty slide preview
+ * and the page shows no download button. Clearing the stale layout value
+ * lets the page render preview_module with its download. Only posts in a
+ * content type that renders preview_module are listed.
+ */
+function adapt_hidden_download_rows() {
+	global $wpdb;
+	$ids = $wpdb->get_col(
+		"SELECT p.ID FROM {$wpdb->posts} p
+		JOIN {$wpdb->postmeta} lt ON lt.post_id = p.ID AND lt.meta_key = 'post_layout_type' AND lt.meta_value = 'slide-layout'
+		JOIN {$wpdb->postmeta} pd ON pd.post_id = p.ID AND pd.meta_key = 'preview_module_0_download' AND pd.meta_value <> ''
+		LEFT JOIN {$wpdb->postmeta} sd ON sd.post_id = p.ID AND sd.meta_key = 'slide_preview_module_0_download'
+		WHERE p.post_status = 'publish' AND p.post_type = 'post' AND ( sd.meta_value IS NULL OR sd.meta_value = '' )"
+	);
+	$out = [];
+	foreach ( $ids as $id ) {
+		$file = get_attached_file( (int) get_post_meta( $id, 'preview_module_0_download', true ) );
+		if ( $file && file_exists( $file ) && has_term( [ 'data-insights', 'market-narratives', 'persona-profiles' ], 'filter-types', $id ) ) {
+			$out[ (int) $id ] = basename( $file );
+		}
+	}
+	return $out;
+}
+
+function adapt_hidden_download_section() {
+	$rows = adapt_hidden_download_rows();
+	echo '<h2>Download attached but not shown</h2><p>Posts whose report is attached in the preview module but whose page shows the old slide preview with no download button: <strong>' . count( $rows ) . '</strong>.</p>';
+
+	if ( isset( $_POST['adapt_hiddendl_nonce'] ) ) {
+		if ( wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_hiddendl_nonce'] ) ), 'adapt_hiddendl' ) && ! empty( $_POST['adapt_hiddendl_confirm'] ) ) {
+			foreach ( array_keys( $rows ) as $id ) {
+				add_post_meta( $id, '_adapt_dl_before_fix', 'post_layout_type|slide-layout' );
+				delete_post_meta( $id, 'post_layout_type' );
+				clean_post_cache( $id );
+				if ( function_exists( 'rocket_clean_post' ) ) {
+					rocket_clean_post( $id );
+				}
+			}
+			echo '<div class="notice notice-success"><p><strong>Done.</strong> Cleared the old slide layout on ' . count( $rows ) . ' post(s). The previous value is kept in _adapt_dl_before_fix.</p></div>';
+			return;
+		}
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed.</p></div>';
+	}
+
+	if ( ! $rows ) {
+		return;
+	}
+	echo '<table class="widefat striped"><tr><th>ID</th><th>Title</th><th>Attached report</th></tr>';
+	foreach ( $rows as $id => $file ) {
+		echo '<tr><td><a href="' . esc_url( get_edit_post_link( $id ) ) . '">' . (int) $id . '</a></td><td><a href="' . esc_url( get_permalink( $id ) ) . '">' . esc_html( get_the_title( $id ) ) . '</a></td><td><code>' . esc_html( $file ) . '</code></td></tr>';
+	}
+	echo '</table><form method="post">';
+	wp_nonce_field( 'adapt_hiddendl', 'adapt_hiddendl_nonce' );
+	echo '<p><label><input type="checkbox" name="adapt_hiddendl_confirm" value="1" required> I understand this clears the old slide layout setting on ' . count( $rows ) . ' post(s) on THIS site so the attached report shows. The previous value is kept.</label></p>';
+	submit_button( 'Show the download on ' . count( $rows ) . ' post(s)' );
+	echo '</form>';
 }
 
 /**
