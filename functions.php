@@ -5611,3 +5611,221 @@ function adapt_audit_link_replacements_page() {
 	}
 	echo '</div>';
 }
+
+/**
+ * Audit Internal Links (temporary tool, audit point 1).
+ *
+ * The 27 Nov 2026 audit found 602 links inside articles pointing at old
+ * portal addresses. The redirects added since then make most of them land on
+ * the right report, but the article text still carries the old address. This
+ * tool rewrites those links to the current address, so they no longer depend
+ * on a redirect.
+ *
+ * The old-to-new list lives in includes/_audit-internal-link-map.php (paths
+ * only). Before anything is changed, every new address is checked against a
+ * published item on THIS site; addresses that do not match are skipped and
+ * listed. Only the path of each href is changed - the domain, query string
+ * and anchor are kept. The page previews every match in published post
+ * content and in plain (non-serialised) custom fields. A confirmed POST writes
+ * directly, keeps the previous field value in _adapt_intlink_backup and logs
+ * each change in _adapt_intlink_log so it can be reversed.
+ */
+add_action( 'admin_menu', function () {
+	add_management_page(
+		'Audit Internal Links (temp)',
+		'Audit Internal Links (temp)',
+		'manage_options',
+		'adapt-audit-internal-links',
+		'adapt_audit_internal_links_page'
+	);
+} );
+
+/**
+ * The old-to-new map, keyed by lowercase old path without a trailing slash.
+ */
+function adapt_audit_internal_link_map() {
+	static $map = null;
+	if ( null === $map ) {
+		$map = [];
+		$raw = include get_template_directory() . '/includes/_audit-internal-link-map.php';
+		foreach ( (array) $raw as $old => $new ) {
+			$map[ strtolower( untrailingslashit( $old ) ) ] = $new;
+		}
+	}
+	return $map;
+}
+
+/**
+ * True when $path is the permalink of a published item on this site.
+ */
+function adapt_audit_internal_target_is_live( $path ) {
+	static $cache = [];
+	$key = strtolower( untrailingslashit( $path ) );
+	if ( isset( $cache[ $key ] ) ) {
+		return $cache[ $key ];
+	}
+	$slug  = basename( $key );
+	$types = array_values( get_post_types( [ 'public' => true ] ) );
+	$ids   = get_posts( [
+		'name'             => $slug,
+		'post_type'        => $types,
+		'post_status'      => 'publish',
+		'posts_per_page'   => 10,
+		'fields'           => 'ids',
+		'suppress_filters' => true,
+	] );
+	$live = false;
+	foreach ( $ids as $id ) {
+		$link_path = strtolower( untrailingslashit( (string) wp_parse_url( get_permalink( $id ), PHP_URL_PATH ) ) );
+		if ( $link_path === $key ) {
+			$live = true;
+			break;
+		}
+	}
+	$cache[ $key ] = $live;
+	return $live;
+}
+
+/**
+ * Find every internal href in $text whose path is in the map.
+ *
+ * @return array[] [ old href, new href ].
+ */
+function adapt_audit_internal_link_matches( $text, $map, $live ) {
+	$found = [];
+	if ( ! preg_match_all( '#href\s*=\s*(["\'])(.*?)\1#is', (string) $text, $m ) ) {
+		return $found;
+	}
+	foreach ( array_unique( $m[2] ) as $href ) {
+		if ( ! preg_match( '#^((?:https?:)?//[a-z0-9.-]*adapt\.com\.au)?(/[^?\#]*)(.*)$#i', $href, $parts ) ) {
+			continue;
+		}
+		$key = strtolower( untrailingslashit( rawurldecode( $parts[2] ) ) );
+		if ( ! isset( $map[ $key ] ) || empty( $live[ $key ] ) ) {
+			continue;
+		}
+		$found[] = [ $href, $parts[1] . $map[ $key ] . $parts[3] ];
+	}
+	return $found;
+}
+
+function adapt_audit_internal_links_page() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	global $wpdb;
+	@set_time_limit( 300 );
+	echo '<div class="wrap"><h1>Audit internal links (temporary)</h1>';
+
+	$map     = adapt_audit_internal_link_map();
+	$live    = [];
+	$skipped = [];
+	foreach ( $map as $old => $new ) {
+		$live[ $old ] = adapt_audit_internal_target_is_live( $new );
+		if ( ! $live[ $old ] ) {
+			$skipped[ $old ] = $new;
+		}
+	}
+	echo '<p>' . count( $map ) . ' old addresses in the list; ' . ( count( $map ) - count( $skipped ) ) . ' have a current address that is a published item on this site. ' . count( $skipped ) . ' are skipped.</p>';
+
+	// Prefilter in SQL on the last part of each old address, then match exactly in PHP.
+	$slugs = array_unique( array_map( 'basename', array_keys( array_diff_key( $map, $skipped ) ) ) );
+	$targets = [];
+	if ( $slugs ) {
+		$like = implode( ' OR ', array_map( function ( $s ) use ( $wpdb ) {
+			return $wpdb->prepare( 'x LIKE %s', '%' . $wpdb->esc_like( $s ) . '%' );
+		}, $slugs ) );
+
+		$posts = $wpdb->get_results( "SELECT ID, post_content FROM {$wpdb->posts} WHERE post_status = 'publish' AND post_type NOT IN ( 'revision', 'acf-field', 'acf-field-group', 'nav_menu_item' ) AND ( " . str_replace( 'x LIKE', 'post_content LIKE', $like ) . ' )' );
+		foreach ( $posts as $p ) {
+			$matches = adapt_audit_internal_link_matches( $p->post_content, $map, $live );
+			if ( $matches ) {
+				$targets[] = [ 'kind' => 'content', 'id' => (int) $p->ID, 'meta_id' => 0, 'key' => 'post_content', 'text' => $p->post_content, 'matches' => $matches ];
+			}
+		}
+		unset( $posts );
+
+		$last = 0;
+		do {
+			$rows = $wpdb->get_results( $wpdb->prepare( "SELECT pm.meta_id, pm.post_id, pm.meta_key, pm.meta_value FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE pm.meta_id > %d AND p.post_status = 'publish' AND p.post_type NOT IN ( 'revision', 'acf-field', 'acf-field-group', 'nav_menu_item' ) AND pm.meta_key NOT LIKE '\\_%%' AND ( " . str_replace( [ 'x LIKE', '%' ], [ 'pm.meta_value LIKE', '%%' ], $like ) . ' ) ORDER BY pm.meta_id LIMIT 300', $last ) );
+			foreach ( $rows as $mrow ) {
+				$last = (int) $mrow->meta_id;
+				if ( is_serialized( $mrow->meta_value ) ) {
+					continue;
+				}
+				$matches = adapt_audit_internal_link_matches( $mrow->meta_value, $map, $live );
+				if ( $matches ) {
+					$targets[] = [ 'kind' => 'meta', 'id' => (int) $mrow->post_id, 'meta_id' => (int) $mrow->meta_id, 'key' => $mrow->meta_key, 'text' => $mrow->meta_value, 'matches' => $matches ];
+				}
+			}
+		} while ( count( $rows ) === 300 );
+	}
+
+	$total = 0;
+	foreach ( $targets as $t ) {
+		$total += count( $t['matches'] );
+	}
+	echo '<p><strong>' . (int) $total . '</strong> old links found in ' . count( $targets ) . ' field(s) across ' . count( array_unique( wp_list_pluck( $targets, 'id' ) ) ) . ' item(s).</p>';
+
+	if ( isset( $_POST['adapt_intlink_nonce'] ) ) {
+		if ( wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_intlink_nonce'] ) ), 'adapt_intlink' ) && ! empty( $_POST['adapt_intlink_confirm'] ) ) {
+			$done  = 0;
+			$items = [];
+			foreach ( $targets as $t ) {
+				$new_text = $t['text'];
+				foreach ( $t['matches'] as $mt ) {
+					$new_text = str_replace( [ '"' . $mt[0] . '"', "'" . $mt[0] . "'" ], [ '"' . $mt[1] . '"', "'" . $mt[1] . "'" ], $new_text );
+				}
+				if ( $new_text === $t['text'] ) {
+					continue;
+				}
+				add_post_meta( $t['id'], '_adapt_intlink_backup', wp_slash( [ 'field' => $t['key'], 'meta_id' => $t['meta_id'], 'before' => $t['text'] ] ) );
+				foreach ( $t['matches'] as $mt ) {
+					add_post_meta( $t['id'], '_adapt_intlink_log', wp_slash( $t['key'] . '|' . $mt[0] . '|' . $mt[1] ) );
+					++$done;
+				}
+				if ( 'content' === $t['kind'] ) {
+					$wpdb->update( $wpdb->posts, [ 'post_content' => $new_text ], [ 'ID' => $t['id'] ] );
+				} else {
+					$wpdb->update( $wpdb->postmeta, [ 'meta_value' => $new_text ], [ 'meta_id' => $t['meta_id'] ] );
+					wp_cache_delete( $t['id'], 'post_meta' );
+				}
+				$items[ $t['id'] ] = true;
+			}
+			foreach ( array_keys( $items ) as $id ) {
+				clean_post_cache( $id );
+				if ( function_exists( 'rocket_clean_post' ) ) {
+					rocket_clean_post( $id );
+				}
+			}
+			echo '<div class="notice notice-success"><p><strong>Done.</strong> Rewrote ' . (int) $done . ' link(s) in ' . count( $items ) . ' item(s). Previous field values are kept in _adapt_intlink_backup and each change is logged in _adapt_intlink_log.</p></div></div>';
+			return;
+		}
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed.</p></div>';
+	}
+
+	if ( $total ) {
+		echo '<form method="post">';
+		wp_nonce_field( 'adapt_intlink', 'adapt_intlink_nonce' );
+		echo '<p><label><input type="checkbox" name="adapt_intlink_confirm" value="1" required> I understand this rewrites ' . (int) $total . ' link(s) on THIS site. Previous values are kept so it can be reversed.</label></p>';
+		submit_button( 'Rewrite ' . (int) $total . ' link(s)' );
+		echo '</form>';
+	}
+
+	echo '<h2>Links to rewrite</h2><table class="widefat striped"><tr><th>ID</th><th>Title</th><th>Field</th><th>Old link</th><th>New link</th></tr>';
+	foreach ( $targets as $t ) {
+		foreach ( $t['matches'] as $mt ) {
+			echo '<tr><td><a href="' . esc_url( get_edit_post_link( $t['id'] ) ) . '">' . (int) $t['id'] . '</a></td><td>' . esc_html( get_the_title( $t['id'] ) ) . '</td><td><code>' . esc_html( $t['key'] ) . '</code></td><td><code>' . esc_html( $mt[0] ) . '</code></td><td><code>' . esc_html( $mt[1] ) . '</code></td></tr>';
+		}
+	}
+	echo '</table>';
+
+	if ( $skipped ) {
+		echo '<h2>Skipped: current address not found on this site</h2><table class="widefat striped"><tr><th>Old address</th><th>Expected current address</th></tr>';
+		foreach ( $skipped as $old => $new ) {
+			echo '<tr><td><code>' . esc_html( $old ) . '</code></td><td><code>' . esc_html( $new ) . '</code></td></tr>';
+		}
+		echo '</table>';
+	}
+	echo '</div>';
+}
