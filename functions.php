@@ -5908,3 +5908,426 @@ function adapt_audit_internal_links_page() {
 	}
 	echo '</div>';
 }
+
+/**
+ * Audit Tag Proposals (temporary tool, audit points 5 to 7).
+ *
+ * Applies the rows ADAPT approved in the returned proposal workbook
+ * (Portal tag and topic corrections - proposal for review 2026-12-09.xlsx).
+ * The machine-readable version of each proposed change lives in
+ * includes/_audit-tag-proposals.php, keyed by audit ID. The workbook only
+ * supplies the decision: Approve applies the proposed change; Change applies
+ * the same kind of change with the terms written in Corrected value (by name
+ * or slug); Reject and blank rows are ignored.
+ *
+ * Upload the workbook, review the preview (every post, taxonomy, before and
+ * after, and any address change), then confirm. Changes that move a post to
+ * a new address update its Permalinks Customizer address; the old address
+ * then reaches the post through the existing old-slug redirect. Previous
+ * terms and addresses are kept in _adapt_tagfix_backup and each applied
+ * audit ID is logged in _adapt_tagfix_log.
+ */
+add_action( 'admin_menu', function () {
+	add_management_page(
+		'Audit Tag Proposals (temp)',
+		'Audit Tag Proposals (temp)',
+		'manage_options',
+		'adapt-audit-tag-proposals',
+		'adapt_audit_tag_proposals_page'
+	);
+} );
+
+function adapt_audit_tag_proposals() {
+	static $map = null;
+	if ( null === $map ) {
+		$map = (array) include get_template_directory() . '/includes/_audit-tag-proposals.php';
+	}
+	return $map;
+}
+
+/**
+ * Read one sheet of an .xlsx file into rows of [ column letter => text ].
+ */
+function adapt_read_xlsx_sheet( $file, $sheet_name ) {
+	if ( ! class_exists( 'ZipArchive' ) ) {
+		return new WP_Error( 'zip', 'ZipArchive is not available on this server.' );
+	}
+	$zip = new ZipArchive();
+	if ( true !== $zip->open( $file ) ) {
+		return new WP_Error( 'open', 'Could not open the workbook.' );
+	}
+	$workbook = $zip->getFromName( 'xl/workbook.xml' );
+	$rels     = $zip->getFromName( 'xl/_rels/workbook.xml.rels' );
+	if ( ! $workbook || ! $rels ) {
+		$zip->close();
+		return new WP_Error( 'format', 'This does not look like an Excel workbook.' );
+	}
+	$rid = '';
+	if ( preg_match_all( '#<sheet\b[^>]*>#', $workbook, $sheets ) ) {
+		foreach ( $sheets[0] as $tag ) {
+			if ( preg_match( '#name="([^"]*)"#', $tag, $n ) && html_entity_decode( $n[1], ENT_QUOTES | ENT_XML1 ) === $sheet_name && preg_match( '#r:id="([^"]*)"#', $tag, $r ) ) {
+				$rid = $r[1];
+			}
+		}
+	}
+	$target = '';
+	if ( $rid && preg_match_all( '#<Relationship\b[^>]*>#', $rels, $rel_tags ) ) {
+		foreach ( $rel_tags[0] as $tag ) {
+			if ( false !== strpos( $tag, 'Id="' . $rid . '"' ) && preg_match( '#Target="([^"]*)"#', $tag, $t ) ) {
+				$target = ltrim( preg_replace( '#^/?xl/#', '', $t[1] ), '/' );
+			}
+		}
+	}
+	if ( ! $target ) {
+		$zip->close();
+		return new WP_Error( 'sheet', 'The workbook has no sheet called ' . $sheet_name . '.' );
+	}
+	$shared = [];
+	$ss     = $zip->getFromName( 'xl/sharedStrings.xml' );
+	if ( $ss && preg_match_all( '#<si>(.*?)</si>#s', $ss, $si ) ) {
+		foreach ( $si[1] as $s ) {
+			preg_match_all( '#<t\b[^>]*>(.*?)</t>#s', $s, $ts );
+			$shared[] = html_entity_decode( implode( '', $ts[1] ), ENT_QUOTES | ENT_XML1, 'UTF-8' );
+		}
+	}
+	$xml = $zip->getFromName( 'xl/' . $target );
+	$zip->close();
+	$rows = [];
+	if ( $xml && preg_match_all( '#<row\b[^>]*>(.*?)</row>#s', $xml, $row_matches ) ) {
+		foreach ( $row_matches[1] as $row_xml ) {
+			$row = [];
+			preg_match_all( '#<c\b([^>]*?)(?:/>|>(.*?)</c>)#s', $row_xml, $cells, PREG_SET_ORDER );
+			foreach ( $cells as $c ) {
+				if ( ! preg_match( '#r="([A-Z]+)\d+"#', $c[1], $ref ) ) {
+					continue;
+				}
+				$inner = $c[2] ?? '';
+				$value = '';
+				if ( preg_match( '#t="s"#', $c[1] ) && preg_match( '#<v>(.*?)</v>#s', $inner, $v ) ) {
+					$value = $shared[ (int) $v[1] ] ?? '';
+				} elseif ( preg_match( '#t="inlineStr"#', $c[1] ) ) {
+					preg_match_all( '#<t\b[^>]*>(.*?)</t>#s', $inner, $ts );
+					$value = html_entity_decode( implode( '', $ts[1] ), ENT_QUOTES | ENT_XML1, 'UTF-8' );
+				} elseif ( preg_match( '#<v>(.*?)</v>#s', $inner, $v ) ) {
+					$value = html_entity_decode( $v[1], ENT_QUOTES | ENT_XML1, 'UTF-8' );
+				}
+				$row[ $ref[1] ] = trim( $value );
+			}
+			$rows[] = $row;
+		}
+	}
+	return $rows;
+}
+
+/**
+ * Find a term in $tax by slug or by name (case-insensitive). Knows the
+ * data-egde to data-edge slug fix (audit S-08) so either spelling works.
+ */
+function adapt_tagfix_find_term( $tax, $value ) {
+	$value = trim( (string) $value );
+	if ( '' === $value ) {
+		return null;
+	}
+	$aliases = [ 'data-egde' => 'data-edge', 'data-edge' => 'data-egde' ];
+	foreach ( array_unique( [ $value, sanitize_title( $value ), $aliases[ $value ] ?? '' ] ) as $slug ) {
+		if ( '' !== $slug ) {
+			$t = get_term_by( 'slug', $slug, $tax );
+			if ( $t ) {
+				return $t;
+			}
+		}
+	}
+	$t = get_term_by( 'name', $value, $tax );
+	if ( $t ) {
+		return $t;
+	}
+	$t = get_term_by( 'name', html_entity_decode( str_replace( '&', '&amp;', $value ) ), $tax );
+	return $t ? $t : null;
+}
+
+/**
+ * Work out every change from the stored decisions. Returns
+ * [ 'posts' => [ post_id => [ 'before' => [tax => slugs], 'after' => [tax => slugs], 'audit' => ids, 'address' => [from, to] ] ], 'skipped' => [ [ audit id, reason ] ] ].
+ */
+function adapt_tagfix_plan( $decisions ) {
+	global $wpdb;
+	$map     = adapt_audit_tag_proposals();
+	$posts   = [];
+	$skipped = [];
+	ksort( $decisions );
+	foreach ( $decisions as $aid => $d ) {
+		$decision = strtolower( $d['decision'] );
+		if ( ! in_array( $decision, [ 'approve', 'change' ], true ) ) {
+			continue;
+		}
+		if ( ! isset( $map[ $aid ] ) ) {
+			$skipped[] = [ $aid, 'No machine-readable change for this row; apply it by hand.' ];
+			continue;
+		}
+		$row  = $map[ $aid ];
+		$pid  = (int) $row['post'];
+		$post = get_post( $pid );
+		if ( ! $post || 'publish' !== $post->post_status ) {
+			$skipped[] = [ $aid, 'Post ' . $pid . ' is not a published item on this site.' ];
+			continue;
+		}
+		$ops = $row['ops'];
+		if ( 'change' === $decision ) {
+			$first = null;
+			foreach ( $ops as $op ) {
+				if ( isset( $op['tax'] ) ) {
+					$first = $op;
+					break;
+				}
+			}
+			if ( ! $first || count( $ops ) > 1 ) {
+				$skipped[] = [ $aid, 'Change on a row with more than one part (or nothing to change); apply it by hand: ' . $d['corrected'] ];
+				continue;
+			}
+			// Term names can contain commas (e.g. Data, AI & Analytics Leaders),
+			// so swap those for their slug before splitting the list.
+			$corrected = (string) $d['corrected'];
+			$all_terms = get_terms( [ 'taxonomy' => $first['tax'], 'hide_empty' => false ] );
+			foreach ( is_wp_error( $all_terms ) ? [] : $all_terms as $t ) {
+				$name = html_entity_decode( $t->name, ENT_QUOTES, 'UTF-8' );
+				if ( false !== strpos( $name, ',' ) ) {
+					$corrected = str_ireplace( $name, $t->slug, $corrected );
+				}
+			}
+			$terms = array_filter( array_map( 'trim', preg_split( '#[,;]#', $corrected ) ) );
+			$ops   = [ [ 'tax' => $first['tax'], 'op' => $first['op'], 'terms' => $terms ] ];
+		}
+		if ( ! isset( $posts[ $pid ] ) ) {
+			$posts[ $pid ] = [ 'before' => [], 'after' => [], 'audit' => [], 'address' => null ];
+		}
+		$ok      = true;
+		$pending = $posts[ $pid ]['after'];
+		foreach ( $ops as $op ) {
+			if ( 'noop' === $op['op'] ) {
+				continue;
+			}
+			$tax = $op['tax'];
+			if ( ! taxonomy_exists( $tax ) ) {
+				$skipped[] = [ $aid, 'Taxonomy ' . $tax . ' does not exist on this site.' ];
+				$ok        = false;
+				break;
+			}
+			if ( ! isset( $posts[ $pid ]['before'][ $tax ] ) ) {
+				$current = wp_get_object_terms( $pid, $tax, [ 'fields' => 'slugs' ] );
+				$posts[ $pid ]['before'][ $tax ] = is_wp_error( $current ) ? [] : $current;
+			}
+			if ( ! isset( $pending[ $tax ] ) ) {
+				$pending[ $tax ] = $posts[ $pid ]['before'][ $tax ];
+			}
+			$slugs = [];
+			foreach ( $op['terms'] as $value ) {
+				$t = adapt_tagfix_find_term( $tax, $value );
+				if ( ! $t ) {
+					$skipped[] = [ $aid, 'No ' . $tax . ' term called ' . $value . ' on this site.' ];
+					$ok        = false;
+					break 2;
+				}
+				$slugs[] = $t->slug;
+			}
+			if ( 'set' === $op['op'] ) {
+				$pending[ $tax ] = $slugs;
+			} elseif ( 'add' === $op['op'] ) {
+				$pending[ $tax ] = array_values( array_unique( array_merge( $pending[ $tax ], $slugs ) ) );
+			} elseif ( 'remove' === $op['op'] ) {
+				$pending[ $tax ] = array_values( array_diff( $pending[ $tax ], $slugs ) );
+			}
+		}
+		if ( $ok ) {
+			$posts[ $pid ]['after']   = $pending;
+			$posts[ $pid ]['audit'][] = $aid;
+		}
+	}
+
+	// Address changes for posts whose URL topic or content type changed.
+	$taken = [];
+	foreach ( $wpdb->get_results( "SELECT pm.post_id, LOWER( TRIM( BOTH '/' FROM pm.meta_value ) ) AS v FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE pm.meta_key = 'permalink_customizer' AND pm.meta_value <> '' AND p.post_status = 'publish'" ) as $r ) {
+		$taken[ $r->v ][ (int) $r->post_id ] = true;
+	}
+	$first_by_name = function ( $tax, $slugs ) {
+		$names = [];
+		foreach ( $slugs as $s ) {
+			$t = get_term_by( 'slug', $s, $tax );
+			if ( $t ) {
+				$names[ $t->slug ] = $t->name;
+			}
+		}
+		asort( $names, SORT_NATURAL | SORT_FLAG_CASE );
+		return (string) key( $names );
+	};
+	foreach ( $posts as $pid => &$p ) {
+		foreach ( $p['after'] as $tax => $slugs ) {
+			$before = $p['before'][ $tax ];
+			sort( $before );
+			sort( $slugs );
+			if ( $before === $slugs ) {
+				unset( $p['after'][ $tax ] );
+			}
+		}
+		if ( 'post' !== get_post_type( $pid ) || ( ! isset( $p['after']['url-topic'] ) && ! isset( $p['after']['filter-types'] ) ) ) {
+			continue;
+		}
+		$current = trim( (string) get_post_meta( $pid, 'permalink_customizer', true ), '/' );
+		$slug    = get_post_field( 'post_name', $pid );
+		$old     = $first_by_name( 'url-topic', $p['before']['url-topic'] ?? wp_get_object_terms( $pid, 'url-topic', [ 'fields' => 'slugs' ] ) ) . '/' . $first_by_name( 'filter-types', $p['before']['filter-types'] ?? wp_get_object_terms( $pid, 'filter-types', [ 'fields' => 'slugs' ] ) ) . '/' . $slug;
+		$new     = $first_by_name( 'url-topic', $p['after']['url-topic'] ?? ( $p['before']['url-topic'] ?? wp_get_object_terms( $pid, 'url-topic', [ 'fields' => 'slugs' ] ) ) ) . '/' . $first_by_name( 'filter-types', $p['after']['filter-types'] ?? ( $p['before']['filter-types'] ?? wp_get_object_terms( $pid, 'filter-types', [ 'fields' => 'slugs' ] ) ) ) . '/' . $slug;
+		if ( strtolower( $new ) === strtolower( $current ) ) {
+			continue;
+		}
+		if ( strtolower( $current ) !== strtolower( $old ) ) {
+			$p['address'] = [ $current, $new, 'left as is (the current address does not follow the usual pattern)' ];
+		} elseif ( preg_match( '#(^/|//|/$)#', $new ) ) {
+			$p['address'] = [ $current, $new, 'left as is (missing URL topic or content type)' ];
+		} elseif ( isset( $taken[ strtolower( $new ) ] ) && array_diff_key( $taken[ strtolower( $new ) ], [ $pid => true ] ) ) {
+			$p['address'] = [ $current, $new, 'left as is (the new address is already used)' ];
+		} else {
+			$p['address']                    = [ $current, $new, 'ok' ];
+			$taken[ strtolower( $new ) ][ $pid ] = true;
+		}
+	}
+	unset( $p );
+	$posts = array_filter( $posts, function ( $p ) {
+		return $p['after'] || ( $p['address'] && 'ok' === $p['address'][2] );
+	} );
+	return [ 'posts' => $posts, 'skipped' => $skipped ];
+}
+
+function adapt_audit_tag_proposals_page() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	$key = 'adapt_tagfix_decisions_' . get_current_user_id();
+	echo '<div class="wrap"><h1>Audit tag proposals (temporary)</h1>';
+	echo '<p>Applies the rows marked Approve or Change in the returned proposal workbook. ' . count( adapt_audit_tag_proposals() ) . ' rows have a machine-readable change.</p>';
+
+	// Step 1: upload.
+	if ( isset( $_POST['adapt_tagfix_upload_nonce'] ) ) {
+		if ( ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_tagfix_upload_nonce'] ) ), 'adapt_tagfix_upload' ) || empty( $_FILES['adapt_tagfix_file']['tmp_name'] ) ) {
+			echo '<div class="notice notice-error"><p>Could not read that upload - nothing was changed.</p></div>';
+		} else {
+			$rows = adapt_read_xlsx_sheet( $_FILES['adapt_tagfix_file']['tmp_name'], 'Proposals' );
+			if ( is_wp_error( $rows ) ) {
+				echo '<div class="notice notice-error"><p>' . esc_html( $rows->get_error_message() ) . '</p></div>';
+			} else {
+				$header    = array_shift( $rows );
+				$col       = array_flip( array_map( 'strtolower', (array) $header ) );
+				$decisions = [];
+				foreach ( $rows as $r ) {
+					$aid = $r[ $col['audit id'] ?? 'A' ] ?? '';
+					if ( preg_match( '#^P-\d+$#', $aid ) ) {
+						$decisions[ $aid ] = [
+							'decision'  => $r[ $col['decision'] ?? 'N' ] ?? '',
+							'corrected' => $r[ $col['corrected value'] ?? 'O' ] ?? '',
+						];
+					}
+				}
+				set_transient( $key, $decisions, DAY_IN_SECONDS );
+				$counts = array_count_values( array_map( function ( $d ) {
+					return '' === $d['decision'] ? '(blank)' : ucfirst( strtolower( $d['decision'] ) );
+				}, $decisions ) );
+				echo '<div class="notice notice-success"><p>Read ' . count( $decisions ) . ' rows. ';
+				foreach ( $counts as $k => $v ) {
+					echo esc_html( $k ) . ': <strong>' . (int) $v . '</strong>. ';
+				}
+				echo '</p></div>';
+			}
+		}
+	}
+
+	$decisions = get_transient( $key );
+	if ( ! $decisions ) {
+		echo '<form method="post" enctype="multipart/form-data">';
+		wp_nonce_field( 'adapt_tagfix_upload', 'adapt_tagfix_upload_nonce' );
+		echo '<p><input type="file" name="adapt_tagfix_file" accept=".xlsx" required></p>';
+		submit_button( 'Upload and preview' );
+		echo '</form></div>';
+		return;
+	}
+
+	$plan = adapt_tagfix_plan( $decisions );
+
+	// Step 3: apply.
+	if ( isset( $_POST['adapt_tagfix_apply_nonce'] ) ) {
+		if ( wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_tagfix_apply_nonce'] ) ), 'adapt_tagfix_apply' ) && ! empty( $_POST['adapt_tagfix_confirm'] ) ) {
+			$moved = 0;
+			foreach ( $plan['posts'] as $pid => $p ) {
+				$backup = [ 'time' => current_time( 'mysql' ), 'audit' => $p['audit'], 'terms' => array_intersect_key( $p['before'], $p['after'] ) ];
+				if ( $p['address'] && 'ok' === $p['address'][2] ) {
+					$backup['permalink_customizer'] = get_post_meta( $pid, 'permalink_customizer', true );
+				}
+				add_post_meta( $pid, '_adapt_tagfix_backup', wp_slash( $backup ) );
+				foreach ( $p['after'] as $tax => $slugs ) {
+					wp_set_object_terms( $pid, $slugs, $tax, false );
+				}
+				if ( $p['address'] && 'ok' === $p['address'][2] ) {
+					update_post_meta( $pid, 'permalink_customizer', $p['address'][1] );
+					++$moved;
+				}
+				foreach ( $p['audit'] as $aid ) {
+					add_post_meta( $pid, '_adapt_tagfix_log', $aid );
+				}
+				clean_post_cache( $pid );
+				if ( function_exists( 'rocket_clean_post' ) ) {
+					rocket_clean_post( $pid );
+				}
+			}
+			delete_transient( $key );
+			echo '<div class="notice notice-success"><p><strong>Done.</strong> Updated ' . count( $plan['posts'] ) . ' post(s), ' . (int) $moved . ' of them moved to a new address (the old address redirects through the old-slug fallback). Previous values are kept in _adapt_tagfix_backup.</p></div></div>';
+			return;
+		}
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed.</p></div>';
+	}
+	if ( isset( $_POST['adapt_tagfix_clear'] ) && check_admin_referer( 'adapt_tagfix_clear' ) ) {
+		delete_transient( $key );
+		echo '<p>Cleared. Reload to upload another workbook.</p></div>';
+		return;
+	}
+
+	// Step 2: preview.
+	$address_ok = 0;
+	foreach ( $plan['posts'] as $p ) {
+		$address_ok += ( $p['address'] && 'ok' === $p['address'][2] ) ? 1 : 0;
+	}
+	echo '<p><strong>' . count( $plan['posts'] ) . '</strong> post(s) will change, ' . (int) $address_ok . ' of them to a new address. ' . count( $plan['skipped'] ) . ' approved row(s) are skipped (listed below).</p>';
+	if ( $plan['posts'] ) {
+		echo '<form method="post">';
+		wp_nonce_field( 'adapt_tagfix_apply', 'adapt_tagfix_apply_nonce' );
+		echo '<p><label><input type="checkbox" name="adapt_tagfix_confirm" value="1" required> I understand this changes the tags on ' . count( $plan['posts'] ) . ' post(s) on THIS site. Previous values are kept so it can be reversed.</label></p>';
+		submit_button( 'Apply ' . count( $plan['posts'] ) . ' post change(s)' );
+		echo '</form>';
+	}
+	echo '<form method="post">';
+	wp_nonce_field( 'adapt_tagfix_clear' );
+	echo '<input type="hidden" name="adapt_tagfix_clear" value="1">';
+	submit_button( 'Clear this workbook', 'secondary', 'submit', false );
+	echo '</form>';
+
+	echo '<h2>Changes</h2><table class="widefat striped"><tr><th>ID</th><th>Title</th><th>Audit rows</th><th>Taxonomy</th><th>Before</th><th>After</th></tr>';
+	foreach ( $plan['posts'] as $pid => $p ) {
+		$first = true;
+		$lines = $p['after'];
+		if ( ! $lines ) {
+			$lines = [ '' => [] ];
+		}
+		foreach ( $lines as $tax => $slugs ) {
+			echo '<tr><td>' . ( $first ? '<a href="' . esc_url( get_edit_post_link( $pid ) ) . '">' . (int) $pid . '</a>' : '' ) . '</td><td>' . ( $first ? esc_html( get_the_title( $pid ) ) : '' ) . '</td><td>' . ( $first ? esc_html( implode( ', ', $p['audit'] ) ) : '' ) . '</td><td><code>' . esc_html( $tax ) . '</code></td><td>' . esc_html( implode( ', ', $p['before'][ $tax ] ?? [] ) ) . '</td><td>' . esc_html( implode( ', ', $slugs ) ) . '</td></tr>';
+			$first = false;
+		}
+		if ( $p['address'] ) {
+			echo '<tr><td></td><td></td><td></td><td>address</td><td><code>' . esc_html( $p['address'][0] ) . '</code></td><td><code>' . esc_html( $p['address'][1] ) . '</code> ' . ( 'ok' === $p['address'][2] ? '' : '<em>' . esc_html( $p['address'][2] ) . '</em>' ) . '</td></tr>';
+		}
+	}
+	echo '</table>';
+	if ( $plan['skipped'] ) {
+		echo '<h2>Skipped</h2><table class="widefat striped"><tr><th>Audit row</th><th>Why</th></tr>';
+		foreach ( $plan['skipped'] as $s ) {
+			echo '<tr><td>' . esc_html( $s[0] ) . '</td><td>' . esc_html( $s[1] ) . '</td></tr>';
+		}
+		echo '</table>';
+	}
+	echo '</div>';
+}
