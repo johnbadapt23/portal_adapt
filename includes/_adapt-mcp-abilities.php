@@ -10,7 +10,10 @@
  * and follow a URL's redirects.
  *
  * Safety:
- * - Every ability here is read-only. Nothing writes to the database.
+ * - Abilities 1 to 6 are read-only. Ability 7 (adapt/update-option-link) can
+ *   change ACF Options menu and footer links; it is registered on staging only
+ *   (filter adapt_mcp_write_enabled), needs manage_options, previews by
+ *   default and keeps a backup of every change.
  * - Each ability needs the adapt_mcp_read capability. It is given to the
  *   "ADAPT MCP Reader" role (created below) and to administrators. Use a
  *   dedicated user with the MCP Reader role and an application password for
@@ -332,11 +335,14 @@ add_action( 'wp_abilities_api_init', function () {
 	// 6. Follow redirects for an address on this site.
 	wp_register_ability( 'adapt/check-url', [
 		'label'               => 'Check an address on this site',
-		'description'         => 'Request an address on this site as a logged-out visitor and report each redirect hop and the final status, so broken or redirected links can be checked. Only addresses on this site are allowed.',
+		'description'         => 'Request an address on this site and report each redirect hop and the final status, so broken or redirected links can be checked. By default it asks as a logged-out visitor; set as_member to ask as the signed-in connector user, so members-only pages are not mistaken for 404s. Only addresses on this site are allowed.',
 		'category'            => 'adapt-portal',
 		'input_schema'        => [
 			'type'       => 'object',
-			'properties' => [ 'url' => [ 'type' => 'string', 'description' => 'Relative path like /topic/ai-innovation/ or a full address on this site.' ] ],
+			'properties' => [
+				'url'       => [ 'type' => 'string', 'description' => 'Relative path like /topic/ai-innovation/ or a full address on this site.' ],
+				'as_member' => [ 'type' => 'boolean', 'description' => 'Ask as the signed-in connector user instead of a logged-out visitor. Default false.' ],
+			],
 			'required'   => [ 'url' ],
 		],
 		'output_schema'       => $any,
@@ -350,9 +356,19 @@ add_action( 'wp_abilities_api_init', function () {
 			if ( wp_parse_url( $url, PHP_URL_HOST ) !== $home ) {
 				return new WP_Error( 'adapt_mcp_offsite', 'Only addresses on ' . $home . ' can be checked.' );
 			}
-			$hops = [];
+			$hops    = [];
+			$headers = [];
+			$session = null;
+			if ( ! empty( $input['as_member'] ) && get_current_user_id() ) {
+				// A short-lived login session for the connector user, removed again below.
+				$uid     = get_current_user_id();
+				$expires = time() + 300;
+				$manager = WP_Session_Tokens::get_instance( $uid );
+				$session = $manager->create( $expires );
+				$headers['Cookie'] = LOGGED_IN_COOKIE . '=' . rawurlencode( wp_generate_auth_cookie( $uid, $expires, 'logged_in', $session ) );
+			}
 			for ( $i = 0; $i < 6; $i++ ) {
-				$r = wp_remote_head( $url, [ 'redirection' => 0, 'timeout' => 15, 'sslverify' => false ] );
+				$r = wp_remote_head( $url, [ 'redirection' => 0, 'timeout' => 15, 'sslverify' => false, 'headers' => $headers ] );
 				if ( is_wp_error( $r ) ) {
 					$hops[] = [ 'url' => $url, 'error' => $r->get_error_message() ];
 					break;
@@ -369,11 +385,165 @@ add_action( 'wp_abilities_api_init', function () {
 					break;
 				}
 			}
-			return [ 'hops' => $hops ];
+			if ( $session ) {
+				WP_Session_Tokens::get_instance( get_current_user_id() )->destroy( $session );
+			}
+			return [ 'as' => $session ? 'signed-in connector user' : 'logged-out visitor', 'hops' => $hops ];
 		},
 		'meta'                => $meta,
 	] );
+
+	// 7. STAGING ONLY: change or remove a link in an ACF Options menu or footer.
+	if ( adapt_mcp_write_enabled() ) {
+		wp_register_ability( 'adapt/update-option-link', [
+			'label'               => 'Change a menu or footer link (staging only)',
+			'description'         => 'Change or remove one link row in an ACF Options repeater such as the footer columns (column_one, column_two, column_two_it, column_three) or the menus (events_menu, events_menu_it, menu_links_top, menu_links_bottom). Find the row by its current link or label. Without apply it only previews the change. With apply it saves, keeping the previous value in the adapt_mcp_option_backups option. Staging only.',
+			'category'            => 'adapt-portal',
+			'input_schema'        => [
+				'type'       => 'object',
+				'properties' => [
+					'field'     => [ 'type' => 'string', 'description' => 'Top-level ACF Options field name, for example column_three.' ],
+					'find'      => [ 'type' => 'string', 'description' => 'The row\'s current link (for example /filter-types/customer-interviews) or its exact label.' ],
+					'action'    => [ 'type' => 'string', 'enum' => [ 'replace', 'remove_row' ], 'description' => 'replace (default) or remove_row.' ],
+					'new_link'  => [ 'type' => 'string', 'description' => 'New link, for replace.' ],
+					'new_label' => [ 'type' => 'string', 'description' => 'New label, for replace. Optional.' ],
+					'apply'     => [ 'type' => 'boolean', 'description' => 'Save the change. Default false (preview only).' ],
+				],
+				'required'   => [ 'field', 'find' ],
+			],
+			'output_schema'       => $any,
+			'permission_callback' => function () {
+				return current_user_can( 'manage_options' );
+			},
+			'execute_callback'    => 'adapt_mcp_update_option_link',
+			'meta'                => [
+				'annotations'  => [ 'readonly' => false, 'destructive' => true, 'idempotent' => true ],
+				'show_in_rest' => true,
+				'mcp'          => [ 'public' => true ],
+			],
+		] );
+	}
 } );
+
+function adapt_mcp_write_enabled() {
+	$enabled = function_exists( 'adapt_is_staging' ) ? adapt_is_staging() : false;
+	return (bool) apply_filters( 'adapt_mcp_write_enabled', $enabled );
+}
+
+/**
+ * Names of the sub fields in a raw ACF row (field key => field name).
+ */
+function adapt_mcp_row_names( $row ) {
+	$names = [];
+	foreach ( array_keys( $row ) as $key ) {
+		$f              = function_exists( 'acf_get_field' ) ? acf_get_field( $key ) : null;
+		$names[ $key ] = $f ? $f['name'] : $key;
+	}
+	return $names;
+}
+
+function adapt_mcp_update_option_link( $input ) {
+	if ( ! adapt_mcp_write_enabled() ) {
+		return new WP_Error( 'adapt_mcp_write_off', 'Changes through the connector are only allowed on staging.' );
+	}
+	$field  = sanitize_key( $input['field'] ?? '' );
+	$find   = trim( (string) ( $input['find'] ?? '' ) );
+	$action = ( $input['action'] ?? 'replace' ) === 'remove_row' ? 'remove_row' : 'replace';
+	$link   = isset( $input['new_link'] ) ? trim( (string) $input['new_link'] ) : null;
+	$label  = isset( $input['new_label'] ) ? trim( (string) $input['new_label'] ) : null;
+	$apply  = ! empty( $input['apply'] );
+	if ( '' === $field || '' === $find ) {
+		return new WP_Error( 'adapt_mcp_args', 'field and find are required.' );
+	}
+	if ( 'replace' === $action && null === $link && null === $label ) {
+		return new WP_Error( 'adapt_mcp_args', 'Give new_link and/or new_label for replace.' );
+	}
+	$before = get_field( $field, 'option', false );
+	if ( ! is_array( $before ) ) {
+		return new WP_Error( 'adapt_mcp_no_field', 'No ACF Options repeater called ' . $field . '.' );
+	}
+	$norm    = function ( $v ) {
+		return untrailingslashit( strtolower( html_entity_decode( trim( (string) $v ) ) ) );
+	};
+	$target  = $norm( $find );
+	$changes = [];
+	$walk    = function ( $value ) use ( &$walk, $norm, $target, $action, $link, $label, &$changes ) {
+		if ( ! is_array( $value ) ) {
+			return $value;
+		}
+		$is_list = array_keys( $value ) === range( 0, count( $value ) - 1 );
+		if ( $is_list ) {
+			$out = [];
+			foreach ( $value as $row ) {
+				if ( is_array( $row ) && ! ( array_keys( $row ) === range( 0, count( $row ) - 1 ) ) ) {
+					$names   = adapt_mcp_row_names( $row );
+					$matched = false;
+					foreach ( $row as $k => $v ) {
+						if ( is_string( $v ) && $norm( $v ) === $target ) {
+							$matched = true;
+						}
+					}
+					if ( $matched ) {
+						$old = [];
+						foreach ( $row as $k => $v ) {
+							if ( is_string( $v ) ) {
+								$old[ $names[ $k ] ] = $v;
+							}
+						}
+						if ( 'remove_row' === $action ) {
+							$changes[] = [ 'removed_row' => $old ];
+							continue;
+						}
+						$new = $row;
+						foreach ( $row as $k => $v ) {
+							if ( ! is_string( $v ) ) {
+								continue;
+							}
+							$n       = $names[ $k ];
+							$is_link = preg_match( '#^(/|https?://|\#)#', trim( $v ) );
+							if ( null !== $link && $is_link && ( $norm( $v ) === $target || in_array( $n, [ 'link', 'url', 'other_link' ], true ) ) ) {
+								$new[ $k ] = $link;
+							}
+							if ( null !== $label && ! $is_link && in_array( $n, [ 'text', 'title', 'label', 'link_text', 'name' ], true ) ) {
+								$new[ $k ] = $label;
+							}
+						}
+						$after = [];
+						foreach ( $new as $k => $v ) {
+							if ( is_string( $v ) ) {
+								$after[ $names[ $k ] ] = $v;
+							}
+						}
+						$changes[] = [ 'before' => $old, 'after' => $after ];
+						$out[]     = $walk( $new );
+						continue;
+					}
+				}
+				$out[] = $walk( $row );
+			}
+			return $out;
+		}
+		foreach ( $value as $k => $v ) {
+			$value[ $k ] = $walk( $v );
+		}
+		return $value;
+	};
+	$after = $walk( $before );
+	if ( ! $changes ) {
+		return [ 'field' => $field, 'applied' => false, 'changes' => [], 'note' => 'No row matched ' . $find . '.' ];
+	}
+	if ( $apply ) {
+		$backups   = get_option( 'adapt_mcp_option_backups', [] );
+		$backups   = is_array( $backups ) ? array_slice( $backups, -49 ) : [];
+		$backups[] = [ 'time' => current_time( 'mysql' ), 'user' => get_current_user_id(), 'field' => $field, 'value' => $before, 'changes' => $changes ];
+		update_option( 'adapt_mcp_option_backups', $backups, false );
+		update_field( $field, $after, 'option' );
+		if ( function_exists( 'rocket_clean_domain' ) ) {
+			rocket_clean_domain();
+		}
+	}
+	return [ 'field' => $field, 'applied' => $apply, 'changes' => $changes, 'note' => $apply ? 'Saved. The previous value is in the adapt_mcp_option_backups option.' : 'Preview only. Run again with apply true to save.' ];
+}
 
 /**
  * Hide every other plugin's abilities from MCP, so the connector sees only the
