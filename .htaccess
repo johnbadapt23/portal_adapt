@@ -1,0 +1,27 @@
+# Theme files are loaded by WordPress from disk and never need to be
+# requested over the web. Block direct requests to:
+# - any PHP file in the theme (a direct request runs it outside WordPress,
+#   fails, and prints the server's file paths in the error), and
+# - developer files that the deploy uploads (project notes, build and lint
+#   configs), which describe how the site is built and hosted.
+# Images, fonts, CSS and JS in assets/ are not affected.
+
+<FilesMatch "\.(php|phtml|md)$">
+	<IfModule mod_authz_core.c>
+		Require all denied
+	</IfModule>
+	<IfModule !mod_authz_core.c>
+		Order allow,deny
+		Deny from all
+	</IfModule>
+</FilesMatch>
+
+<FilesMatch "^(composer\.(json|lock)|package(-lock)?\.json|phpcs\.xml(\.dist)?|faviconData\.json|eslint\.config\.js|gulpfile\.js|\.gitattributes|\.gitignore|\.nvmrc|\.stylelintrc\.json|\.htaccess)$">
+	<IfModule mod_authz_core.c>
+		Require all denied
+	</IfModule>
+	<IfModule !mod_authz_core.c>
+		Order allow,deny
+		Deny from all
+	</IfModule>
+</FilesMatch>
