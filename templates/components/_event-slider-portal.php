@@ -2,7 +2,7 @@
     <div class="container">
         <div class="blockTitle">
             <h2><?php echo esc_html( get_sub_field( 'title' ) ); ?></h2>
-            <a href="/filter-types/expert-presentations/" class="viewAll">View All</a>
+            <a href="/edge-presentations/" class="viewAll">View All</a>
         </div>
     </div>
 
