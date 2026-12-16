@@ -12,6 +12,7 @@ require('includes/_permalinks-customizer-bulk-edit-fix.php');
 require('includes/_memberpress-rocket-cache-fix.php');
 require('includes/_restricted-administrator-role.php');
 require('includes/_kyc-kit-file-gate.php');
+require('includes/_security-hardening.php');
 
 function cc_mime_types($mimes) {
   $mimes['json'] = 'text/plain';
@@ -2514,6 +2515,7 @@ function load_more_resources() {
 
     $page     = isset($_POST['page']) ? intval($_POST['page']) : 1;
     $per_page = isset($_POST['per_page']) ? intval($_POST['per_page']) : 6;
+    $per_page = max( 1, min( 48, $per_page ) ); // public endpoint: keep page size bounded
     $parent_post_id  = isset($_POST['post_id']) ? intval($_POST['post_id']) : 0;
 
     if (!$parent_post_id) {
@@ -2603,6 +2605,7 @@ function load_past_sessions_unique() {
     check_ajax_referer( 'adapt_ajax_nonce', 'nonce' );
     $offset = isset($_POST['offset']) ? intval($_POST['offset']) : 0;
     $posts_per_page = isset($_POST['perpage']) ? intval($_POST['perpage']) : 18;
+    $posts_per_page = max( 1, min( 48, $posts_per_page ) ); // public endpoint: keep page size bounded
     $soft_limit = $posts_per_page * 5; // fetch extra to guarantee 18 visible posts
     $today = wp_date('Ymd');
 

@@ -3,7 +3,7 @@
 <div class="mp_wrapper">
   <?php MeprView::render('/shared/errors', get_defined_vars()); ?>
 
-  <form action="<?php echo parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH); ?>" class="mepr-newpassword-form mepr-form" method="post" novalidate>
+  <form action="<?php echo esc_url( (string) wp_parse_url( wp_unslash( $_SERVER['REQUEST_URI'] ), PHP_URL_PATH ) ); ?>" class="mepr-newpassword-form mepr-form" method="post" novalidate>
     <input type="hidden" name="plugin" value="mepr" />
     <input type="hidden" name="action" value="updatepassword" />
     <?php wp_nonce_field( 'update_password', 'mepr_account_nonce' ); ?>
