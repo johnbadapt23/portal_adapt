@@ -4368,7 +4368,7 @@ add_filter( 'do_redirect_guess_404_permalink', '__return_false' );
  * @see "Research portal audit 2026-11-27.xlsx", Platform issues tab.
  */
 function adapt_redirect_old_slug_to_current_item() {
-	if ( ! is_404() || 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+	if ( ! is_404() || ! in_array( $_SERVER['REQUEST_METHOD'] ?? '', [ 'GET', 'HEAD' ], true ) ) {
 		return;
 	}
 
@@ -4448,7 +4448,7 @@ add_action( 'wp', 'adapt_redirect_old_slug_to_current_item' );
  * terms, so this is the one explicit 301 that correction leaves dead.
  */
 function adapt_redirect_old_data_egde_term() {
-	if ( 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+	if ( ! in_array( $_SERVER['REQUEST_METHOD'] ?? '', [ 'GET', 'HEAD' ], true ) ) {
 		return;
 	}
 	$path = rtrim( (string) wp_parse_url( esc_url_raw( $_SERVER['REQUEST_URI'] ?? '' ), PHP_URL_PATH ), '/' );
@@ -4482,7 +4482,7 @@ add_action( 'template_redirect', 'adapt_redirect_old_data_egde_term' );
  * is gone too, this does nothing and the 404 stands.
  */
 function adapt_redirect_missing_image_size_to_original() {
-	if ( ! is_404() || 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+	if ( ! is_404() || ! in_array( $_SERVER['REQUEST_METHOD'] ?? '', [ 'GET', 'HEAD' ], true ) ) {
 		return;
 	}
 
@@ -5334,7 +5334,7 @@ function adapt_audit_redirect_map() {
 }
 
 function adapt_apply_audit_redirect_map() {
-	if ( is_admin() || wp_doing_ajax() || 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+	if ( is_admin() || wp_doing_ajax() || ! in_array( $_SERVER['REQUEST_METHOD'] ?? '', [ 'GET', 'HEAD' ], true ) ) {
 		return;
 	}
 	$path = wp_parse_url( (string) ( $_SERVER['REQUEST_URI'] ?? '' ), PHP_URL_PATH );
