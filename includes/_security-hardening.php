@@ -30,6 +30,20 @@ add_action( 'init', function () {
 	}
 }, 0 );
 
+/**
+ * Members-only archives (Announcements, Interactive Dashboards) used to send
+ * logged-out visitors to a hardcoded production login URL from inside the
+ * template, after page output had started. Redirect before any output, to
+ * this site's own login page.
+ */
+add_action( 'template_redirect', 'adapt_redirect_logged_out_archives' );
+function adapt_redirect_logged_out_archives() {
+	if ( ! is_user_logged_in() && is_post_type_archive( [ 'announcement', 'dashboard' ] ) ) {
+		wp_safe_redirect( home_url( '/login/' ) );
+		exit;
+	}
+}
+
 // Stop advertising the pingback endpoint in page headers.
 add_filter( 'wp_headers', function ( $headers ) {
 	unset( $headers['X-Pingback'] );

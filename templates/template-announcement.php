@@ -1,7 +1,8 @@
 <?php $current_user = wp_get_current_user();
 // echo $current_user;
 if ( 0 == $current_user->ID ) {
-    header("Location: https://research.adapt.com.au/login/");
+    // Normally handled earlier by adapt_redirect_logged_out_archives(); kept as a fallback.
+    wp_safe_redirect( home_url( '/login/' ) );
     exit;
 } ?>
 
