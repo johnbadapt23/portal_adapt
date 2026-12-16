@@ -2013,9 +2013,11 @@ function adapt_invalidate_visible_terms_cache() {
     // that mode. Flush that cache group first to cover that case, then still
     // run the wp_options sweep so this also works correctly when there's no
     // persistent object cache (transients stored as real wp_options rows).
-    if ( wp_using_ext_object_cache() && function_exists( 'wp_cache_flush_group' ) ) {
-        wp_cache_flush_group( 'transient' );
-    }
+    // wp_cache_flush_group( 'transient' ) used to run here. With Redis it
+    // scans the whole shared Redis keyspace in one blocking script (about
+    // 1.15 s each, twice per save), which froze Redis for all three sites
+    // and showed visitors 'Error establishing a Redis connection'. The
+    // cache-bust version bump above already makes every old key unreachable.
 
     global $wpdb;
 
@@ -2735,9 +2737,11 @@ function adapt_invalidate_pool_cache() {
     // See adapt_invalidate_visible_terms_cache() above for why this flush is
     // needed: set_transient() stores in the 'transient' object-cache group
     // when a persistent cache is active, bypassing wp_options entirely.
-    if ( wp_using_ext_object_cache() && function_exists( 'wp_cache_flush_group' ) ) {
-        wp_cache_flush_group( 'transient' );
-    }
+    // wp_cache_flush_group( 'transient' ) used to run here. With Redis it
+    // scans the whole shared Redis keyspace in one blocking script (about
+    // 1.15 s each, twice per save), which froze Redis for all three sites
+    // and showed visitors 'Error establishing a Redis connection'. The
+    // cache-bust version bump above already makes every old key unreachable.
 
     global $wpdb;
 
