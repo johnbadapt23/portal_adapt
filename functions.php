@@ -1,6 +1,7 @@
 <?php
 
 // Includes
+require('includes/_staging-timing.php'); // first, so it can time the rest of the theme
 require('includes/_hooks.php');
 require('includes/_setup.php');
 require('includes/_menu.php');
@@ -11,6 +12,7 @@ require('includes/_feedback-survey.php');
 require('includes/_permalinks-customizer-bulk-edit-fix.php');
 require('includes/_memberpress-rocket-cache-fix.php');
 require('includes/_restricted-administrator-role.php');
+require('includes/_adapt-mcp-abilities.php');
 require('includes/_kyc-kit-file-gate.php');
 require('includes/_security-hardening.php');
 
@@ -2796,6 +2798,16 @@ add_action( 'delete_term', 'adapt_invalidate_pool_cache' );
  * '/wp-content/uploads' marker in the URL's path, so it resolves correctly
  * regardless of which domain/scheme the URL happens to use, as long as the
  * relative path under uploads is correct for THIS server.
+ *
+ * 2026-12-02: also rawurldecode()s the relative path before treating it as
+ * a filesystem path. wp_parse_url()'s 'path' component is the raw,
+ * still-percent-encoded URL path - a filename containing a space, an
+ * en-dash, or any other character WordPress's uploader percent-encodes in
+ * the stored URL (e.g. "Report%20%E2%80%93%20Q3.pdf") would otherwise
+ * never match the real on-disk filename, so file_exists() would silently
+ * report false even though the file is genuinely there. Flagged as a
+ * known gap in the Nov 23 gated-download security remediation; this is
+ * the fix for it.
  */
 function adapt_resolve_upload_path_from_url( $file_url, $upload_dir ) {
 	$parsed = wp_parse_url( $file_url );
@@ -2807,7 +2819,7 @@ function adapt_resolve_upload_path_from_url( $file_url, $upload_dir ) {
 		return false;
 	}
 
-	$relative = substr( $path, $pos + strlen( $marker ) );
+	$relative = rawurldecode( substr( $path, $pos + strlen( $marker ) ) );
 	return $upload_dir['basedir'] . $relative;
 }
 
@@ -3355,6 +3367,62 @@ function adapt_relocate_gated_downloads( $post_id ) {
                 }
             }
             $row_index++;
+        }
+    }
+
+    // Safety-net sweep, reading wp_postmeta directly instead of going
+    // through ACF's repeater API at all.
+    //
+    // The Nov 23 security remediation found two separate ways the five
+    // ACF-based paths above can see nothing for a field that genuinely
+    // has a value in the database: a repeater's field group recreated
+    // with a new key, orphaning old stored meta under the previous key
+    // (confirmed root cause - have_rows()/get_field_object() silently
+    // return false for it, no error, nothing visibly wrong); and a
+    // second, never-fully-root-caused failure where even a currently
+    // valid field key was missed specifically when this function was
+    // run across many posts in a single request (a one-off backfill).
+    // Both were worked around at the time with a throwaway script that
+    // read wp_postmeta directly and bypassed ACF entirely - which is
+    // exactly what let it succeed where the ACF-based paths above did
+    // not. This makes that same bypass a permanent part of this
+    // function, not just a one-time fix: any future recurrence of
+    // either problem now self-heals the next time the post is saved,
+    // instead of silently leaving a file exposed again until someone
+    // notices and reruns a manual script by hand.
+    global $wpdb;
+    $raw_meta = $wpdb->get_results(
+        $wpdb->prepare(
+            "SELECT meta_key, meta_value FROM {$wpdb->postmeta} WHERE post_id = %d AND ( meta_key LIKE %s OR meta_key LIKE %s )",
+            $post_id,
+            '%' . $wpdb->esc_like( 'download_url' ),
+            '%' . $wpdb->esc_like( 'share_download_url' )
+        )
+    );
+    foreach ( $raw_meta as $meta_row ) {
+        $file_url = $meta_row->meta_value;
+        if ( ! is_string( $file_url ) || 0 !== strpos( $file_url, 'http' ) ) {
+            continue; // not a plain public URL - empty, serialized, or some other shape.
+        }
+        if ( strpos( $file_url, '/protected-reports/' ) !== false ) {
+            continue; // already relocated.
+        }
+
+        $src = adapt_resolve_upload_path_from_url( $file_url, $upload_dir );
+        if ( ! $src || ! file_exists( $src ) ) {
+            continue; // not an uploads URL, or the file is already gone/moved.
+        }
+
+        $basename = basename( $src );
+        $dest     = $protected_dir . '/' . $basename;
+        if ( file_exists( $dest ) && realpath( $dest ) !== realpath( $src ) ) {
+            $dest = $protected_dir . '/' . $post_id . '_' . $basename;
+        }
+
+        if ( @rename( $src, $dest ) ) {
+            update_post_meta( $post_id, $meta_row->meta_key, $protected_url . '/' . basename( $dest ) );
+        } else {
+            error_log( "adapt_relocate_gated_downloads: safety-net sweep failed to move {$src} to {$dest} for post {$post_id} (meta key {$meta_row->meta_key})" );
         }
     }
 }
@@ -4233,31 +4301,2043 @@ function adapt_can_view_market_narratives(): bool {
 }
 
 /**
- * Stop WordPress from silently "best guessing" a redirect for an old or
- * retired item address.
+ * Stop WordPress's OWN old-slug guesser from silently "best guessing" a
+ * redirect for an old or retired item address.
  *
- * Portal audit 2026-11-27 (Site-wide issues S-01 / S-02 / S-12): most of
- * the portal's 602 broken portal links trace back to one root cause --
- * WordPress's own wp_old_slug_redirect() / redirect_canonical() behaviour
- * (identifiable by the response header `x-redirect-by: WordPress`). When a
- * visitor hits a pre-migration URL that no longer matches any post slug,
- * WordPress tries to guess the post the visitor meant and 301s to it. On
- * this portal that guess is wrong often enough to chain through two to
- * four other stale addresses before landing on an unrelated item -- 323 of
- * the audited links end on one unrelated "How Urgent Is Sustainability for
- * Australian Organisations" item (whose own address now 404s), and 53 end
- * on a stock image -- rather than the visitor simply getting a clean 404.
- *
- * Disabling the guess here makes a dead old link 404 immediately and
- * honestly instead of silently redirecting a visitor to the wrong page.
- * This does not by itself fix the 602 broken-link rows: the correct old
- * to new address for each one still needs to be worked out and added as
- * an explicit redirect (a job for a redirects plugin or hosting-level
- * rule, since mapping each old address to the right current item is
- * editorial/content work, not something safe to infer from code). This
- * change only removes the actively misleading guess-and-redirect
- * behaviour the audit flagged as the fix-this-first root cause.
+ * Portal audit 2026-11-27 (Site-wide issues S-01 / S-02 / S-12) flagged
+ * 602 broken portal links. This disables WordPress core's own
+ * wp_old_slug_redirect()/redirect_canonical() fuzzy-guess fallback, which
+ * is a real and worthwhile fix on its own merits - but 2026-12-02 testing
+ * (see note on adapt_redirect_old_slug_to_current_item() below) found it is
+ * NOT the main source of the wrong redirects the audit saw. Keep this; it
+ * just isn't the whole story.
  *
  * @see https://developer.wordpress.org/reference/hooks/do_redirect_guess_404_permalink/
  */
 add_filter( 'do_redirect_guess_404_permalink', '__return_false' );
+
+/**
+ * Redirect a dead old-style portal link straight to its current address,
+ * when - and only when - the old address's final path segment is an exact,
+ * unambiguous match for a currently published item's slug.
+ *
+ * Portal audit 2026-11-27: 602 broken portal links on 108 items, almost all
+ * pre-restructure addresses (e.g. /strategic-business-initiatives/...,
+ * /applications/..., /ecosystem-partners/...) whose content still exists,
+ * just at a new address after the site's topic restructure. Checking the
+ * audit workbook's 600 broken portal-link rows against the live site's
+ * current item slugs (via the REST API, read only) found that 447 of them
+ * resolve to exactly one current, published item by an EXACT final-slug
+ * match - not a fuzzy guess.
+ *
+ * IMPORTANT, found 2026-12-02 after this shipped: this function is NOT
+ * the fix for most of those 447 rows in practice. The real source of the
+ * audit's "redirects to a wrong, unrelated page" symptom is the
+ * Permalinks Customizer plugin's own "Redirects" table (wp-admin ->
+ * Permalinks Customizer -> Redirects) - a ~13,000-row, years-accumulated
+ * history of old-custom-permalink -> new-custom-permalink mappings that
+ * plugin auto-creates whenever a post's custom permalink changes. It
+ * resolves an exact path match against that table and redirects before
+ * WordPress's own query runs at all (is_404() is FALSE the whole time,
+ * confirmed via a debug header and via Redirection's 404 monitor logging
+ * zero hits for these URLs), so nothing hooked anywhere in this file -
+ * tried at template_redirect priority 1, and then at the earlier 'wp'
+ * action, neither made any difference - ever gets a turn. Several rows in
+ * that table are themselves wrong or contradictory (A -> B and B -> A both
+ * enabled), which is what produces the audit's "chains through two to
+ * four stale addresses before landing on an unrelated item" symptom.
+ *
+ * This function is left in - harmless, and it still correctly handles any
+ * dead link whose slug has NO conflicting entry in that plugin's table, by
+ * the same exact-match logic described above - but fixing the bulk of the
+ * 447 rows means cleaning up the wrong/contradictory rows in Permalinks
+ * Customizer's own Redirects table, not more code here. That is a data
+ * clean-up task, separate from this commit.
+ *
+ * 2026-12-02 follow-up: that data clean-up has now happened on staging (the
+ * ~5,200 broken/looping/contradictory rows in Permalinks Customizer's own
+ * table were disabled via the temporary audit tool above), which turns a
+ * batch of these old addresses into genuine 404s for the first time - this
+ * function's turn to try an exact-match before now. It was still only
+ * checking post_type post/partners, the same scope gap the audit tool itself
+ * had before being corrected to check every public, viewable post type -
+ * widened here to match, so a dead link to a page, event, advisor profile
+ * etc. that still exists under this exact slug is now also caught, not just
+ * a dead link to a plain post.
+ *
+ * @see "Research portal audit 2026-11-27.xlsx", Platform issues tab.
+ */
+function adapt_redirect_old_slug_to_current_item() {
+	if ( ! is_404() || 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+		return;
+	}
+
+	$path = wp_parse_url( esc_url_raw( $_SERVER['REQUEST_URI'] ?? '' ), PHP_URL_PATH );
+	if ( ! $path ) {
+		return;
+	}
+	$path = rawurldecode( $path );
+
+	// Never touch core/admin/API routes - these wouldn't normally reach a
+	// 404 template anyway, but belt and braces.
+	if ( preg_match( '#^/(wp-admin|wp-login\.php|wp-json|wp-content)(/|$)#', $path ) ) {
+		return;
+	}
+
+	$segments = array_values( array_filter( explode( '/', $path ) ) );
+	if ( empty( $segments ) ) {
+		return;
+	}
+	$slug = sanitize_title( end( $segments ) );
+	if ( '' === $slug ) {
+		return;
+	}
+
+	// Every public, viewable post type - not just post/partners - so a dead
+	// link to a page, event, advisor profile etc. is caught too, mirroring
+	// the same scope fix already made to the Permalinks Customizer audit
+	// tool's own live-page check above.
+	$public_types = get_post_types( [ 'public' => true ], 'names' );
+	unset( $public_types['attachment'] );
+
+	$matches = get_posts( [
+		'name'           => $slug,
+		'post_type'      => array_values( $public_types ),
+		'post_status'    => 'publish',
+		'posts_per_page' => 2, // only need to know whether there's more than one
+		'no_found_rows'  => true,
+		'orderby'        => 'none',
+	] );
+
+	if ( 1 !== count( $matches ) ) {
+		return; // no match, or an ambiguous one - leave the clean 404 alone.
+	}
+
+	// Never redirect a request to its own address. 2026-12-07: two
+	// benchmark pages whose custom permalink was stored with a leading
+	// slash 404'd at their own address, and this fallback then sent them
+	// back to that same address in an endless loop.
+	$target      = get_permalink( $matches[0] );
+	$target_path = trim( (string) wp_parse_url( $target, PHP_URL_PATH ), '/' );
+	if ( '' === $target_path || trim( $path, '/' ) === $target_path || trim( $path, '/' ) === trim( preg_replace( '#/+#', '/', $target_path ), '/' ) ) {
+		return;
+	}
+
+	wp_safe_redirect( $target, 301 );
+	exit;
+}
+// Hooked on 'wp', not 'template_redirect'. A priority-1 template_redirect
+// registration (tried and reverted - see git history) did not work: a debug
+// header proved this callback was never even reached for the affected
+// URLs, meaning whatever intercepts them exits before template_redirect
+// fires at all, so no priority on that action could ever win the race.
+// 'wp' fires strictly earlier in WP's own request lifecycle
+// (WP::main() -> parse_request() -> send_headers() -> query_posts() ->
+// handle_404() -> the 'wp' action -> 'template_redirect'), after is_404()
+// is already fully settled by handle_404(), so this is not a timing
+// gamble - it runs before WordPress's own wp_old_slug_redirect() /
+// redirect_canonical() and any plugin's template_redirect-based redirect
+// handling can act, every time, by construction rather than by priority
+// number.
+add_action( 'wp', 'adapt_redirect_old_slug_to_current_item' );
+
+/**
+ * S-08 (portal audit 2026-11-27): the Data & AI Edge event tag's slug was
+ * misspelt "data-egde" (term already corrected to "data-edge" in the admin
+ * on 2 Dec 2026). WordPress has no equivalent of its post-slug redirect for
+ * terms, so this is the one explicit 301 that correction leaves dead.
+ */
+function adapt_redirect_old_data_egde_term() {
+	if ( 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+		return;
+	}
+	$path = rtrim( (string) wp_parse_url( esc_url_raw( $_SERVER['REQUEST_URI'] ?? '' ), PHP_URL_PATH ), '/' );
+	if ( '/insights-event/data-egde' !== $path ) {
+		return;
+	}
+	$term = get_term_by( 'slug', 'data-edge', 'insights-event' );
+	if ( ! $term || is_wp_error( $term ) ) {
+		return;
+	}
+	wp_safe_redirect( get_term_link( $term ), 301 );
+	exit;
+}
+add_action( 'template_redirect', 'adapt_redirect_old_data_egde_term' );
+
+/**
+ * Serve the full-size image when only a cropped/resized WordPress-generated
+ * size (e.g. -1024x576.jpeg) is missing from disk but the original upload
+ * is still there.
+ *
+ * Portal audit 2026-11-27 found four such 404s (P-0603 to P-0606): in each
+ * case the original image file (eg ..._001.jpeg) loads fine, only the one
+ * generated size referenced in the post content is gone - most likely
+ * never regenerated after a past media change, or removed by a cleanup
+ * pass that didn't know the content still linked to it directly.
+ *
+ * This is a narrow, mechanical check: it only fires on an actual 404 for
+ * an uploads-folder URL whose name matches WordPress's own "-WIDTHxHEIGHT"
+ * generated-size suffix, and only redirects when the original file (same
+ * name with that suffix removed) genuinely exists on disk. If the original
+ * is gone too, this does nothing and the 404 stands.
+ */
+function adapt_redirect_missing_image_size_to_original() {
+	if ( ! is_404() || 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+		return;
+	}
+
+	$path = (string) wp_parse_url( esc_url_raw( $_SERVER['REQUEST_URI'] ?? '' ), PHP_URL_PATH );
+	if ( ! $path ) {
+		return;
+	}
+
+	$upload_dir     = wp_upload_dir();
+	$base_url_path  = (string) wp_parse_url( $upload_dir['baseurl'], PHP_URL_PATH );
+	if ( '' === $base_url_path || 0 !== strpos( $path, $base_url_path . '/' ) ) {
+		return; // not an uploads-folder URL.
+	}
+
+	// WordPress's own generated-size suffix, right before an image
+	// extension (eg "-1024x576.jpeg", "-150x150.png").
+	if ( ! preg_match( '#^(.+)-\d+x\d+(\.(?:jpe?g|png|gif|webp|bmp))$#i', $path, $m ) ) {
+		return;
+	}
+	$original_path = $m[1] . $m[2];
+	$relative      = substr( $original_path, strlen( $base_url_path ) );
+	$disk_path     = $upload_dir['basedir'] . $relative;
+
+	if ( ! file_exists( $disk_path ) ) {
+		return; // the original is gone too - nothing safe to do here.
+	}
+
+	wp_safe_redirect( $upload_dir['baseurl'] . $relative, 301 );
+	exit;
+}
+add_action( 'template_redirect', 'adapt_redirect_missing_image_size_to_original' );
+
+/**
+ * TEMPORARY, read-only diagnostic (remove once findings are captured -
+ * see the matching note in PROJECT-HANDOFF.md style used for the earlier
+ * autoloaded-options check).
+ *
+ * The Permalinks Customizer plugin keeps its own "Redirects" table -
+ * ~13,000 rows, auto-created for years whenever a post's custom permalink
+ * changed - and 2026-12-02 testing found it, not WordPress core, is the
+ * actual source of the audit's "redirects to a wrong, unrelated page"
+ * symptom (see the comment on adapt_redirect_old_slug_to_current_item()
+ * above). This page finds that table, follows every enabled redirect
+ * chain to its end, and flags rows whose chain does not land on a
+ * currently published item's real current permalink, plus any pair of
+ * rows that contradict each other (A -> B and B -> A both enabled). It
+ * makes no writes of any kind.
+ */
+add_action( 'admin_menu', function () {
+	add_management_page(
+		'PC Redirects Audit (temp)',
+		'PC Redirects Audit (temp)',
+		'manage_options',
+		'adapt-pc-redirects-audit',
+		'adapt_pc_redirects_audit_page'
+	);
+} );
+
+function adapt_pc_redirects_audit_page() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	global $wpdb;
+
+	echo '<div class="wrap"><h1>Permalinks Customizer Redirects Audit (temporary, read-only)</h1>';
+
+	// Step 1: find the table.
+	$candidates = $wpdb->get_col( "SHOW TABLES LIKE '%" . $wpdb->esc_like( 'redirect' ) . "%'" );
+	if ( empty( $candidates ) ) {
+		$candidates = $wpdb->get_col( "SHOW TABLES LIKE '%" . $wpdb->esc_like( 'permalink' ) . "%'" );
+	}
+
+	echo '<h2>Candidate tables</h2><table class="widefat"><tr><th>Table</th><th>Row count</th><th>Columns</th></tr>';
+	$best_table   = null;
+	$best_columns = [];
+	$best_diff    = PHP_INT_MAX;
+	foreach ( $candidates as $table ) {
+		// phpcs:ignore WordPress.DB -- table name comes from SHOW TABLES, not user input.
+		$count = (int) $wpdb->get_var( "SELECT COUNT(*) FROM `{$table}`" );
+		$cols  = $wpdb->get_col( "DESCRIBE `{$table}`", 0 );
+		echo '<tr><td>' . esc_html( $table ) . '</td><td>' . esc_html( $count ) . '</td><td>' . esc_html( implode( ', ', $cols ) ) . '</td></tr>';
+
+		$diff = abs( $count - 12907 );
+		if ( $diff < $best_diff && $count > 1000 ) {
+			$best_diff    = $diff;
+			$best_table   = $table;
+			$best_columns = $cols;
+		}
+	}
+	echo '</table>';
+
+	if ( ! $best_table ) {
+		echo '<p><strong>No clear candidate table found with a plausible row count. Stopping here - adjust the LIKE patterns above.</strong></p></div>';
+		return;
+	}
+
+	echo '<h2>Best match: <code>' . esc_html( $best_table ) . '</code></h2>';
+
+	// Step 2: show a few raw sample rows so column meaning can be confirmed.
+	$sample = $wpdb->get_results( "SELECT * FROM `{$best_table}` LIMIT 5", ARRAY_A );
+	echo '<h3>Sample rows (raw)</h3><pre>' . esc_html( print_r( $sample, true ) ) . '</pre>';
+
+	// Step 3: try to guess the from/to/status columns by name.
+	$col_from   = null;
+	$col_to     = null;
+	$col_status = null;
+	$col_type   = null;
+	foreach ( $best_columns as $c ) {
+		$lc = strtolower( $c );
+		if ( null === $col_from && ( false !== strpos( $lc, 'from' ) || false !== strpos( $lc, 'source' ) || false !== strpos( $lc, 'old' ) ) ) {
+			$col_from = $c;
+		}
+		if ( null === $col_to && ( false !== strpos( $lc, 'to' ) || false !== strpos( $lc, 'target' ) || false !== strpos( $lc, 'new' ) || false !== strpos( $lc, 'destination' ) ) ) {
+			$col_to = $c;
+		}
+		if ( null === $col_status && ( false !== strpos( $lc, 'status' ) || false !== strpos( $lc, 'enable' ) || false !== strpos( $lc, 'active' ) ) ) {
+			$col_status = $c;
+		}
+		if ( null === $col_type && false !== strpos( $lc, 'type' ) ) {
+			$col_type = $c;
+		}
+	}
+
+	echo '<h3>Guessed columns</h3><pre>' . esc_html( print_r( compact( 'col_from', 'col_to', 'col_status', 'col_type' ), true ) ) . '</pre>';
+
+	if ( ! $col_from || ! $col_to ) {
+		echo '<p><strong>Could not confidently guess the from/to columns from names alone - check the sample rows above and the full column list, then this script needs a manual column mapping.</strong></p></div>';
+		return;
+	}
+
+	// The table actually has a dedicated boolean "enable" column (1/0) -
+	// separate from "redirect_status", whose values are "auto"/"manual"
+	// (how the row was created, not whether it's active). Use "enable"
+	// directly when it exists; fall back to the guessed status column.
+	$col_enable = in_array( 'enable', $best_columns, true ) ? 'enable' : $col_status;
+
+	// Step 4: pull every row (single query - this is what we're avoiding
+	// doing via 646 HTTP page loads).
+	$rows = $wpdb->get_results( "SELECT id AS rid, `{$col_from}` AS rfrom, `{$col_to}` AS rto" . ( $col_enable ? ", `{$col_enable}` AS renable" : '' ) . ( $col_type ? ", `{$col_type}` AS rtype" : '' ) . " FROM `{$best_table}`", ARRAY_A );
+
+	echo '<h3>Total rows pulled: ' . esc_html( count( $rows ) ) . ' (enable column used: ' . esc_html( $col_enable ?: 'none found - treating all as enabled' ) . ')</h3>';
+
+	// Normalise a value to a path-only string with exactly one leading
+	// slash and no trailing slash. Rows in this table are inconsistent
+	// about leading slashes (some have one, some don't), and get_permalink()
+	// always returns an absolute URL (so always has one after parsing) -
+	// without this, nothing would ever match even when it genuinely should.
+	$norm = function ( $v ) {
+		$v    = (string) $v;
+		$path = wp_parse_url( $v, PHP_URL_PATH );
+		if ( null === $path || '' === $path ) {
+			$path = $v;
+		}
+		$path = '/' . ltrim( $path, '/' );
+		$path = rtrim( $path, '/' );
+		return ( '' === $path ) ? '/' : $path;
+	};
+
+	// Build enabled from->to map (normalised), tracking duplicates.
+	$is_enabled = function ( $row ) use ( $col_enable ) {
+		if ( ! $col_enable ) {
+			return true; // no usable column found - assume all count.
+		}
+		$v = strtolower( trim( (string) $row['renable'] ) );
+		return in_array( $v, [ '1', 'enabled', 'enable', 'yes', 'true', 'active' ], true );
+	};
+
+	$edges          = [];
+	$enabled_rows   = []; // list of ['id'=>int,'from'=>string,'to'=>string] - one entry per enabled row, keeping the row's real id so a flagged chain can be traced back to the exact row(s) to disable.
+	$enabled_count  = 0;
+	$disabled_count = 0;
+	foreach ( $rows as $row ) {
+		if ( $is_enabled( $row ) ) {
+			++$enabled_count;
+			$from = $norm( $row['rfrom'] );
+			$to   = $norm( $row['rto'] );
+			if ( '' === $from || '' === $to || $from === $to ) {
+				continue;
+			}
+			$edges[ $from ][] = $to;
+			$enabled_rows[]   = [
+				'id'   => (int) $row['rid'],
+				'from' => $from,
+				'to'   => $to,
+			];
+		} else {
+			++$disabled_count;
+		}
+	}
+
+	echo '<p>Enabled: ' . esc_html( $enabled_count ) . ' / Disabled: ' . esc_html( $disabled_count ) . '</p>';
+
+	// Detect contradictory pairs: A->B and B->A both enabled.
+	$contradictions = [];
+	foreach ( $edges as $from => $tos ) {
+		foreach ( $tos as $to ) {
+			if ( isset( $edges[ $to ] ) && in_array( $from, $edges[ $to ], true ) ) {
+				$pair = [ $from, $to ];
+				sort( $pair );
+				$key = implode( ' <-> ', $pair );
+				$contradictions[ $key ] = $pair;
+			}
+		}
+	}
+
+	// Build current live permalink map across every public, viewable post
+	// type (not just post/partners) - a destination landing on an event,
+	// a page, an advisor profile etc. is just as "live" as a plain post,
+	// and only checking two types would wrongly flag those as broken.
+	$public_types = get_post_types( [ 'public' => true ], 'names' );
+	unset( $public_types['attachment'] );
+	$public_types = array_values( $public_types );
+
+	$posts = get_posts( [
+		'post_type'      => $public_types,
+		'post_status'    => 'publish',
+		'posts_per_page' => -1,
+		'no_found_rows'  => true,
+		'fields'         => 'ids',
+	] );
+	echo '<p>Public post types checked: ' . esc_html( implode( ', ', $public_types ) ) . ' (' . esc_html( count( $posts ) ) . ' published items)</p>';
+
+	// Also check term archive links (categories/tags/custom taxonomies),
+	// since a redirect can legitimately land on an archive, not just a
+	// single item.
+	$taxonomies = get_taxonomies( [ 'public' => true ], 'names' );
+	$terms      = get_terms( [ 'taxonomy' => $taxonomies, 'hide_empty' => false ] );
+	if ( is_wp_error( $terms ) ) {
+		$terms = [];
+	}
+	echo '<p>Public taxonomies checked: ' . esc_html( implode( ', ', $taxonomies ) ) . ' (' . esc_html( count( $terms ) ) . ' terms)</p>';
+
+	$live_paths = [];
+	foreach ( $posts as $post_id ) {
+		$permalink = get_permalink( $post_id );
+		if ( $permalink ) {
+			$p = $norm( $permalink );
+			$live_paths[ $p ] = $post_id;
+		}
+	}
+	foreach ( $terms as $term ) {
+		$link = get_term_link( $term );
+		if ( ! is_wp_error( $link ) && $link ) {
+			$p = $norm( $link );
+			if ( ! isset( $live_paths[ $p ] ) ) {
+				$live_paths[ $p ] = 'term:' . $term->term_id;
+			}
+		}
+	}
+	echo '<p>Live published posts/partners indexed: ' . esc_html( count( $live_paths ) ) . '</p>';
+
+	// Diagnostic only, no write: of EVERY row in this table (enabled or
+	// not - this is independent of the disable action above), how many
+	// have a "from" address whose final URL segment is an exact,
+	// unambiguous match for a currently published item's own slug, under
+	// the same expanded post-type list adapt_redirect_old_slug_to_current_item()
+	// now checks in functions.php. This is what that function would
+	// actually catch on a genuine 404 for that address - it answers
+	// whether widening it was worth doing for this specific dataset.
+	$live_slugs = [];
+	foreach ( $posts as $post_id ) {
+		$post_slug = get_post_field( 'post_name', $post_id );
+		if ( $post_slug ) {
+			$live_slugs[ $post_slug ][] = $post_id;
+		}
+	}
+	// A row whose from-slug matches is only something this fallback would
+	// ever actually be asked to resolve if the request reaches a genuine
+	// 404 in the first place - i.e. the row is currently DISABLED in this
+	// table (an enabled row is still intercepted by Permalinks Customizer
+	// itself before WordPress's own 404 handling runs, so the fallback
+	// never gets a turn for those, match or no match). Split on that.
+	// A match is only a genuine CATCH if the "from" address is actually
+	// different from the live item's own current permalink - 2026-12-02
+	// spot check found many matches (e.g. /register/advantage, already
+	// that product's own real address) are the item's native URL, which
+	// WordPress resolves directly without ever reaching is_404() at all,
+	// regardless of this table. Those are harmless no-ops, not catches,
+	// so they are counted and shown separately rather than inflating the
+	// headline number.
+	$slug_match_disabled      = [];
+	$slug_match_enabled       = [];
+	$slug_match_already_live  = 0;
+	foreach ( $rows as $row ) {
+		$from = $norm( $row['rfrom'] );
+		$segs = array_values( array_filter( explode( '/', $from ) ) );
+		if ( empty( $segs ) ) {
+			continue;
+		}
+		$last = sanitize_title( end( $segs ) );
+		if ( isset( $live_slugs[ $last ] ) && 1 === count( $live_slugs[ $last ] ) ) {
+			$match_id = $live_slugs[ $last ][0];
+			$match_permalink = $norm( get_permalink( $match_id ) );
+			if ( $from === $match_permalink ) {
+				++$slug_match_already_live;
+				continue; // same address as the item's own URL - never a 404 to begin with.
+			}
+			$line = $from . ' -> matches ' . get_post_type( $match_id ) . ' id ' . $match_id . ' (' . get_permalink( $match_id ) . ')';
+			if ( $is_enabled( $row ) ) {
+				$slug_match_enabled[] = $line;
+			} else {
+				$slug_match_disabled[] = $line;
+			}
+		}
+	}
+	echo '<h3>Old-slug fallback coverage check (diagnostic only, no write)</h3>';
+	echo '<p>' . esc_html( $slug_match_already_live ) . ' matches were excluded because the "from" address is already that item\'s own current URL (never a 404 regardless of this table - confirmed live, e.g. /register/advantage).</p>';
+	echo '<p>Of the remaining genuinely different old addresses, <strong>' . esc_html( count( $slug_match_disabled ) ) . ' are currently DISABLED and match a currently live item under a different address</strong> - these actually reach a genuine 404 today, and this is the real, actionable number for what the widened old-slug fallback in functions.php will catch.</p>';
+	echo '<p>' . esc_html( count( $slug_match_enabled ) ) . ' more also match but are still enabled - Permalinks Customizer itself still handles those directly, so the fallback never gets a turn for them; listed only for completeness.</p>';
+	echo '<h4>Sample: disabled rows the fallback will catch (up to 60)</h4><pre>' . esc_html( implode( "\n", array_slice( $slug_match_disabled, 0, 60 ) ) ) . '</pre>';
+	echo '<h4>Sample: still-enabled rows that also happen to match (up to 20, informational only)</h4><pre>' . esc_html( implode( "\n", array_slice( $slug_match_enabled, 0, 20 ) ) ) . '</pre>';
+
+	// Resolve every ENABLED ROW (not just unique from/to pairs) to its
+	// chain terminus, with cycle and contradiction detection, and record
+	// each flagged row's real id in $flag_ids. This is what makes it
+	// possible to disable exactly the flagged rows afterward rather than
+	// only describe them - everything above this point is unchanged
+	// read-only analysis.
+	$ok           = 0;
+	$broken       = 0;
+	$cycles       = 0;
+	$contra_count = 0;
+	$broken_rows  = [];
+	$cycle_rows   = [];
+	$shadow_count = 0;
+	$shadow_rows  = [];
+	$flag_ids     = []; // row id => 'shadow' | 'contradiction' | 'cycle' | 'broken'. A row gets exactly one reason, checked in that priority order, so the counts below stay disjoint and sum to $enabled_count.
+	foreach ( $enabled_rows as $r ) {
+		$id   = $r['id'];
+		$from = $r['from'];
+		$to   = $r['to'];
+
+		// 2026-12-07: a row whose "from" is itself a currently live
+		// item's own address hijacks that live item - Permalinks
+		// Customizer redirects the request before WordPress can serve the
+		// page that really lives there. Example (audit S-12): the
+		// published Cloud, Compute & FinOps Maturity page was being sent
+		// to the Digital CX and EX benchmark by one of these rows. A live
+		// page should always answer at its own address, so these are
+		// flagged first.
+		if ( isset( $live_paths[ $from ] ) ) {
+			++$shadow_count;
+			$flag_ids[ $id ] = 'shadow';
+			if ( count( $shadow_rows ) < 60 ) {
+				$shadow_rows[] = $from . ' -> ' . $to . ' [from is a live item\'s own address]';
+			}
+			continue;
+		}
+
+		// Contradictory on its own terms: some other enabled row points
+		// the reverse direction. Checked first since it's unambiguous.
+		if ( isset( $edges[ $to ] ) && in_array( $from, $edges[ $to ], true ) ) {
+			++$contra_count;
+			$flag_ids[ $id ] = 'contradiction';
+			continue;
+		}
+
+		$chain    = [ $from, $to ];
+		$visited  = [ $from => true, $to => true ];
+		$current  = $to;
+		$is_cycle = false;
+		$hops     = 0;
+		while ( isset( $edges[ $current ] ) && $hops < 25 ) {
+			$next_options = $edges[ $current ];
+			$next         = $next_options[0]; // first match, same as the plugin would likely do.
+			if ( isset( $visited[ $next ] ) ) {
+				$is_cycle = true;
+				break;
+			}
+			$visited[ $next ] = true;
+			$chain[]          = $next;
+			$current          = $next;
+			++$hops;
+		}
+
+		if ( $is_cycle ) {
+			++$cycles;
+			$flag_ids[ $id ] = 'cycle';
+			if ( count( $cycle_rows ) < 40 ) {
+				$cycle_rows[] = implode( ' -> ', $chain ) . ' -> (loops back to ' . $next . ')';
+			}
+			continue;
+		}
+
+		if ( isset( $live_paths[ $current ] ) ) {
+			++$ok;
+		} else {
+			++$broken;
+			$flag_ids[ $id ] = 'broken';
+			if ( count( $broken_rows ) < 60 ) {
+				$broken_rows[] = implode( ' -> ', $chain ) . ' [terminus not a currently live page]';
+			}
+		}
+	}
+
+	echo '<h2>Summary</h2><ul>';
+	echo '<li>Chains landing on a currently live page (any public post type or term archive): ' . esc_html( $ok ) . '</li>';
+	echo '<li>Chains landing somewhere that is NOT currently live: ' . esc_html( $broken ) . '</li>';
+	echo '<li>Chains that loop (A eventually leads back to something already visited): ' . esc_html( $cycles ) . '</li>';
+	echo '<li>Directly contradictory pairs (A -> B and B -> A both enabled): ' . esc_html( count( $contradictions ) ) . ' (' . esc_html( $contra_count ) . ' individual row(s))</li>';
+	echo '<li>Rows that redirect away from a currently live item\'s own address (hijacking that page): ' . esc_html( $shadow_count ) . '</li>';
+	echo '<li><strong>Total rows flagged to disable - hijacking + broken + looping + contradictory, deduplicated: ' . esc_html( count( $flag_ids ) ) . '</strong></li>';
+	echo '</ul>';
+
+	echo '<h3>Sample: rows hijacking a live address (up to 60)</h3><pre>' . esc_html( implode( "\n", $shadow_rows ) ) . '</pre>';
+	echo '<h3>Sample: broken-terminus chains (up to 60)</h3><pre>' . esc_html( implode( "\n", $broken_rows ) ) . '</pre>';
+	echo '<h3>Sample: cyclical chains (up to 40)</h3><pre>' . esc_html( implode( "\n", $cycle_rows ) ) . '</pre>';
+	echo '<h3>Contradictory pairs (all, capped at 200 shown)</h3><pre>' . esc_html( implode( "\n", array_slice( array_keys( $contradictions ), 0, 200 ) ) ) . '</pre>';
+
+	// Step 5 (staging only, for now): offer to disable exactly the flagged
+	// rows. This never deletes anything - it sets the real "enable"
+	// column to 0, which is reversible (re-enable a row in the plugin's
+	// own UI, or re-run the equivalent UPDATE with 1). The id list used
+	// for the UPDATE is the $flag_ids computed above in THIS SAME
+	// request's fresh analysis - never anything read from the submitted
+	// form - so a tampered POST body cannot target different rows than
+	// what this page just showed.
+	echo '<h2>Disable flagged rows (sets enable = 0, does not delete)</h2>';
+
+	if ( isset( $_POST['adapt_pc_disable_nonce'] )
+		&& wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_pc_disable_nonce'] ) ), 'adapt_pc_disable_flagged' )
+		&& ! empty( $_POST['adapt_pc_confirm'] )
+	) {
+		$ids_to_disable = array_map( 'intval', array_keys( $flag_ids ) );
+		$updated        = 0;
+		foreach ( array_chunk( $ids_to_disable, 500 ) as $chunk ) {
+			if ( empty( $chunk ) ) {
+				continue;
+			}
+			$placeholders = implode( ',', array_fill( 0, count( $chunk ), '%d' ) );
+			// phpcs:ignore WordPress.DB -- table/column names come from SHOW TABLES/DESCRIBE above, not user input; every id is intval'd and passed as a prepared placeholder.
+			$sql = $wpdb->prepare( "UPDATE `{$best_table}` SET `{$col_enable}` = 0 WHERE id IN ( {$placeholders} )", $chunk );
+			$wpdb->query( $sql );
+			$updated += (int) $wpdb->rows_affected;
+		}
+		echo '<div class="notice notice-success"><p><strong>Done.</strong> Set enable = 0 on ' . esc_html( $updated ) . ' row(s) (targeted ' . esc_html( count( $ids_to_disable ) ) . '). Reload this page to see fresh before/after numbers.</p></div>';
+	} elseif ( isset( $_POST['adapt_pc_disable_nonce'] ) ) {
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed. Reload the page and try again.</p></div>';
+	}
+
+	if ( $flag_ids ) {
+		echo '<form method="post">';
+		wp_nonce_field( 'adapt_pc_disable_flagged', 'adapt_pc_disable_nonce' );
+		echo '<p><label><input type="checkbox" name="adapt_pc_confirm" value="1" required> I understand this will set <code>enable = 0</code> on ' . esc_html( count( $flag_ids ) ) . ' row(s) in <code>' . esc_html( $best_table ) . '</code> on THIS site. Rows are never deleted and this can be undone.</label></p>';
+		submit_button( 'Disable these ' . count( $flag_ids ) . ' flagged rows now' );
+		echo '</form>';
+	} else {
+		echo '<p>Nothing flagged - nothing to disable.</p>';
+	}
+
+	echo '</div>';
+}
+
+/**
+ * Temporary, read-only admin report: published items that share one
+ * Permalinks Customizer custom permalink (portal audit 2026-11-27, point 1).
+ *
+ * Re-testing the audit's 602 broken portal links on staging (7 Dec 2026)
+ * found a second root cause behind the "redirects to a wrong, unrelated
+ * page" rows: several published items hold the exact same custom permalink
+ * in Permalinks Customizer's post meta, most likely because the posts were
+ * duplicated from one another and the duplicate copied that meta. Only one
+ * of them can answer that address, so links to the others land on the
+ * wrong item. Example: posts 45749, 51536 and 52584 (three different
+ * reports) all use
+ * executive-leadership-strategy/data-insights/government-leaders-investment-priorities-and-metrics-for-initiatives-breakdown-by-organisational-size.
+ *
+ * This page lists every such group and a fix plan, so the fix can be
+ * checked before anything is changed. It only writes when the confirmed
+ * fix form at the bottom is submitted (see
+ * adapt_duplicate_permalinks_fix_section()).
+ */
+add_action( 'admin_menu', function () {
+	add_management_page(
+		'Duplicate Permalinks Audit (temp)',
+		'Duplicate Permalinks Audit (temp)',
+		'manage_options',
+		'adapt-duplicate-permalinks-audit',
+		'adapt_duplicate_permalinks_audit_page'
+	);
+} );
+
+function adapt_duplicate_permalinks_audit_page() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	global $wpdb;
+
+	echo '<div class="wrap"><h1>Duplicate custom permalinks (temporary)</h1>';
+
+	// Which meta keys Permalinks Customizer uses on this site.
+	$keys = $wpdb->get_results(
+		"SELECT meta_key, COUNT(*) AS n FROM {$wpdb->postmeta} WHERE meta_key LIKE '%permalink%' GROUP BY meta_key ORDER BY n DESC"
+	);
+	echo '<h2>Permalink-related meta keys</h2><table class="widefat striped"><tr><th>Meta key</th><th>Rows</th></tr>';
+	foreach ( $keys as $k ) {
+		echo '<tr><td>' . esc_html( $k->meta_key ) . '</td><td>' . esc_html( $k->n ) . '</td></tr>';
+	}
+	echo '</table>';
+
+	$structure = get_option( 'permalink_structure' );
+	$pc_opts   = $wpdb->get_results( "SELECT option_name, LEFT(option_value, 200) AS v FROM {$wpdb->options} WHERE option_name LIKE 'permalinks_customizer%' OR option_name LIKE 'permalink_customizer%'" );
+	echo '<h2>Settings</h2><p>permalink_structure: <code>' . esc_html( $structure ) . '</code></p><table class="widefat striped"><tr><th>Option</th><th>Value (first 200 chars)</th></tr>';
+	foreach ( $pc_opts as $o ) {
+		echo '<tr><td>' . esc_html( $o->option_name ) . '</td><td><code>' . esc_html( $o->v ) . '</code></td></tr>';
+	}
+	echo '</table>';
+
+	$meta_key = 'permalink_customizer';
+	$groups   = $wpdb->get_results(
+		$wpdb->prepare(
+			"SELECT TRIM( BOTH '/' FROM pm.meta_value ) AS link, GROUP_CONCAT( p.ID ORDER BY p.post_date ASC ) AS ids, COUNT(*) AS n
+			FROM {$wpdb->postmeta} pm
+			JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+			WHERE pm.meta_key = %s AND p.post_status = 'publish' AND pm.meta_value <> ''
+			GROUP BY TRIM( BOTH '/' FROM pm.meta_value )
+			HAVING n > 1
+			ORDER BY n DESC",
+			$meta_key
+		)
+	);
+
+	$affected = 0;
+	foreach ( $groups as $g ) {
+		$affected += (int) $g->n;
+	}
+	echo '<h2>Shared custom permalinks</h2>';
+	echo '<p><strong>' . count( $groups ) . '</strong> addresses are shared by <strong>' . (int) $affected . '</strong> published items (meta key <code>' . esc_html( $meta_key ) . '</code>).</p>';
+	echo '<p>"Keeps address" is the item whose own slug matches the shared address, or the oldest item if none match. "Proposed address" for the others keeps the same folders and swaps in the item\'s own slug; "clash" means that proposed address is already used by something else.</p>';
+
+	$all_links = array_flip( array_map( 'strval', $wpdb->get_col( $wpdb->prepare( "SELECT TRIM( BOTH '/' FROM meta_value ) FROM {$wpdb->postmeta} WHERE meta_key = %s", $meta_key ) ) ) );
+
+	echo '<table class="widefat striped"><tr><th>Shared address</th><th>ID</th><th>Type</th><th>Title</th><th>Own slug</th><th>Published</th><th>Keeps address?</th><th>Proposed address</th></tr>';
+	foreach ( $groups as $g ) {
+		$ids   = array_map( 'intval', explode( ',', $g->ids ) );
+		$last  = basename( $g->link );
+		$dir   = trim( dirname( $g->link ), './' );
+		$owner = null;
+		foreach ( $ids as $id ) {
+			if ( get_post_field( 'post_name', $id ) === $last ) {
+				$owner = $id;
+				break;
+			}
+		}
+		if ( null === $owner ) {
+			$owner = $ids[0];
+		}
+		$first = true;
+		foreach ( $ids as $id ) {
+			$slug     = get_post_field( 'post_name', $id );
+			$proposed = '';
+			if ( $id !== $owner ) {
+				$proposed = ( $dir ? $dir . '/' : '' ) . $slug;
+				$proposed = esc_html( $proposed . '/' ) . ( isset( $all_links[ $proposed ] ) ? ' <strong style="color:#b32d2e">clash</strong>' : '' );
+			}
+			echo '<tr>';
+			echo '<td>' . ( $first ? '<code>' . esc_html( $g->link ) . '</code> (' . (int) $g->n . ')' : '' ) . '</td>';
+			echo '<td><a href="' . esc_url( get_edit_post_link( $id ) ) . '">' . (int) $id . '</a></td>';
+			echo '<td>' . esc_html( get_post_type( $id ) ) . '</td>';
+			echo '<td>' . esc_html( get_the_title( $id ) ) . '</td>';
+			echo '<td><code>' . esc_html( $slug ) . '</code></td>';
+			echo '<td>' . esc_html( get_the_date( 'Y-m-d', $id ) ) . '</td>';
+			echo '<td>' . ( $id === $owner ? 'Yes' : '' ) . '</td>';
+			echo '<td>' . ( $proposed ? '<code>' . $proposed . '</code>' : '' ) . '</td>';
+			echo '</tr>';
+			$first = false;
+		}
+	}
+	echo '</table>';
+
+	adapt_duplicate_permalinks_fix_section( $groups, $meta_key );
+	adapt_leading_slash_permalinks_section( $meta_key );
+
+	echo '</div>';
+}
+
+/**
+ * Custom permalinks stored with a leading slash.
+ *
+ * Permalinks Customizer stores its addresses without a leading slash, and
+ * does not match a request against a value that has one, so the item 404s
+ * at its own address (and get_permalink() returns a double slash). Found
+ * 7 Dec 2026 on the Cloud, Compute and FinOps Maturity and IT Budget
+ * Allocation benchmark pages. This lists every published item affected
+ * and, on a confirmed POST, strips the leading slash, keeping the previous
+ * value in _adapt_pc_before_slashfix. Values whose trimmed form is already
+ * used by another item are skipped.
+ */
+function adapt_leading_slash_permalinks_section( $meta_key ) {
+	global $wpdb;
+
+	// Only public, front-end post types. ACF field groups and other
+	// internal types also carry this meta with a leading slash, but it has
+	// no effect on any page, so they are left exactly as they are.
+	$public_types = get_post_types( [ 'public' => true ], 'names' );
+	unset( $public_types['attachment'] );
+	$type_list = "'" . implode( "','", array_map( 'esc_sql', array_values( $public_types ) ) ) . "'";
+
+	$rows = $wpdb->get_results(
+		$wpdb->prepare(
+			"SELECT pm.meta_id, pm.post_id, pm.meta_value FROM {$wpdb->postmeta} pm
+			JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+			WHERE pm.meta_key = %s AND pm.meta_value LIKE %s AND p.post_status = 'publish' AND p.post_type IN ( {$type_list} )",
+			$meta_key,
+			$wpdb->esc_like( '/' ) . '%'
+		)
+	);
+
+	$fixable = [];
+	$skipped = [];
+	foreach ( $rows as $r ) {
+		$trimmed = ltrim( $r->meta_value, '/' );
+		$used_by = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT pm.post_id FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE pm.meta_key = %s AND pm.post_id <> %d AND p.post_status = 'publish' AND p.post_type IN ( {$type_list} ) AND TRIM( BOTH '/' FROM pm.meta_value ) = %s LIMIT 1",
+				$meta_key,
+				$r->post_id,
+				trim( $trimmed, '/' )
+			)
+		);
+		if ( '' === trim( $trimmed, '/' ) || $used_by ) {
+			$skipped[] = [ $r, $used_by ];
+		} else {
+			$fixable[] = [ $r, $trimmed ];
+		}
+	}
+
+	echo '<h2>Custom permalinks stored with a leading slash</h2>';
+	echo '<p>' . count( $rows ) . ' published meta rows start with a slash. <strong>' . count( $fixable ) . '</strong> can be fixed; ' . count( $skipped ) . ' are skipped because the fixed address is already used by another item.</p>';
+
+	if ( isset( $_POST['adapt_slashfix_nonce'] ) ) {
+		if ( wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_slashfix_nonce'] ) ), 'adapt_slashfix_permalinks' ) && ! empty( $_POST['adapt_slashfix_confirm'] ) ) {
+			$done = 0;
+			foreach ( $fixable as $f ) {
+				list( $r, $trimmed ) = $f;
+				add_post_meta( (int) $r->post_id, '_adapt_pc_before_slashfix', $r->meta_value );
+				$wpdb->update( $wpdb->postmeta, [ 'meta_value' => $trimmed ], [ 'meta_id' => (int) $r->meta_id ] );
+				wp_cache_delete( (int) $r->post_id, 'post_meta' );
+				clean_post_cache( (int) $r->post_id );
+				++$done;
+			}
+			echo '<div class="notice notice-success"><p><strong>Done.</strong> Removed the leading slash from ' . (int) $done . ' row(s). Previous values are saved in _adapt_pc_before_slashfix.</p></div>';
+			return;
+		}
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed.</p></div>';
+	}
+
+	echo '<table class="widefat striped"><tr><th>ID</th><th>Type</th><th>Title</th><th>Stored value</th><th>Status</th></tr>';
+	foreach ( array_slice( $fixable, 0, 200 ) as $f ) {
+		$r = $f[0];
+		echo '<tr><td>' . (int) $r->post_id . '</td><td>' . esc_html( get_post_type( $r->post_id ) ) . '</td><td>' . esc_html( get_the_title( $r->post_id ) ) . '</td><td><code>' . esc_html( $r->meta_value ) . '</code></td><td>fixable</td></tr>';
+	}
+	foreach ( $skipped as $sk ) {
+		$r = $sk[0];
+		echo '<tr><td>' . (int) $r->post_id . '</td><td>' . esc_html( get_post_type( $r->post_id ) ) . '</td><td>' . esc_html( get_the_title( $r->post_id ) ) . '</td><td><code>' . esc_html( $r->meta_value ) . '</code></td><td>skipped, used by ' . (int) $sk[1] . '</td></tr>';
+	}
+	echo '</table>';
+
+	if ( $fixable ) {
+		echo '<form method="post">';
+		wp_nonce_field( 'adapt_slashfix_permalinks', 'adapt_slashfix_nonce' );
+		echo '<p><label><input type="checkbox" name="adapt_slashfix_confirm" value="1" required> I understand this removes the leading slash from ' . count( $fixable ) . ' stored permalink(s) on THIS site. Previous values are kept.</label></p>';
+		submit_button( 'Remove the leading slash from ' . count( $fixable ) . ' permalink(s)' );
+		echo '</form>';
+	}
+}
+
+/**
+ * Build the de-duplication plan for the shared custom permalinks found by
+ * adapt_duplicate_permalinks_audit_page(). Only groups with more than one
+ * distinct item are real clashes (many groups are one item that simply has
+ * the same meta row stored twice, which is harmless). In each real clash
+ * the item whose own slug matches the shared address keeps it, or the
+ * oldest item if none match. Every other plain post gets the address
+ * Permalinks Customizer's own post pattern would give it
+ * (url-topic / filter-types / slug), using its own terms. Other post types
+ * (speaker and consultant profiles that share a person's name) are listed
+ * but left alone.
+ *
+ * @return array[] One entry per item that is not the keeper.
+ */
+function adapt_duplicate_permalinks_plan( $groups, $meta_key ) {
+	global $wpdb;
+
+	$taken = [];
+	// Published items only - revisions carry a copy of this meta too and
+	// would otherwise block an address that nothing live is using.
+	foreach ( $wpdb->get_results( $wpdb->prepare( "SELECT pm.post_id, TRIM( BOTH '/' FROM pm.meta_value ) AS v FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE pm.meta_key = %s AND pm.meta_value <> '' AND p.post_status = 'publish'", $meta_key ) ) as $row ) {
+		$taken[ $row->v ][ (int) $row->post_id ] = true;
+	}
+
+	$first_term_slug = function ( $post_id, $taxonomy ) {
+		$terms = wp_get_object_terms( $post_id, $taxonomy, [ 'orderby' => 'name', 'order' => 'ASC' ] );
+		if ( is_wp_error( $terms ) || empty( $terms ) ) {
+			return '';
+		}
+		return $terms[0]->slug;
+	};
+
+	$plan     = [];
+	$proposed = [];
+	foreach ( $groups as $g ) {
+		$ids = array_values( array_unique( array_map( 'intval', explode( ',', $g->ids ) ) ) );
+		if ( count( $ids ) < 2 ) {
+			continue; // same item stored twice - not a real clash.
+		}
+		$last  = basename( $g->link );
+		$parts = explode( '/', $g->link );
+		$owner = null;
+		foreach ( $ids as $id ) {
+			if ( get_post_field( 'post_name', $id ) === $last ) {
+				$owner = $id;
+				break;
+			}
+		}
+		if ( null === $owner ) {
+			$owner = $ids[0]; // GROUP_CONCAT is ordered by post_date, so this is the oldest.
+		}
+		foreach ( $ids as $id ) {
+			if ( $id === $owner ) {
+				continue;
+			}
+			$entry = [
+				'id'     => $id,
+				'title'  => get_the_title( $id ),
+				'type'   => get_post_type( $id ),
+				'from'   => $g->link,
+				'to'     => '',
+				'status' => 'ok',
+				'raw'    => (string) get_post_meta( $id, $meta_key, true ),
+			];
+			if ( 'post' !== $entry['type'] ) {
+				$entry['status'] = 'left alone (not a post)';
+				$plan[]          = $entry;
+				continue;
+			}
+			$topic = $first_term_slug( $id, 'url-topic' );
+			$type  = $first_term_slug( $id, 'filter-types' );
+			if ( '' === $topic && count( $parts ) >= 3 ) {
+				$topic = $parts[0];
+			}
+			if ( '' === $type && count( $parts ) >= 3 ) {
+				$type = $parts[1];
+			}
+			$slug = get_post_field( 'post_name', $id );
+			if ( '' === $topic || '' === $type || '' === $slug ) {
+				$entry['status'] = 'skipped (missing topic, type or slug)';
+				$plan[]          = $entry;
+				continue;
+			}
+			$to          = $topic . '/' . $type . '/' . $slug;
+			$entry['to'] = $to;
+			$others      = isset( $taken[ $to ] ) ? array_diff_key( $taken[ $to ], [ $id => true ] ) : [];
+			if ( $others || isset( $proposed[ $to ] ) ) {
+				$entry['status'] = 'skipped (address already used)';
+			} else {
+				$proposed[ $to ] = $id;
+			}
+			$plan[] = $entry;
+		}
+	}
+	return $plan;
+}
+
+/**
+ * Show the de-duplication plan and, on a confirmed POST, apply it.
+ *
+ * The change list is rebuilt fresh in this request (never read from the
+ * form), each changed item's previous value is kept in the
+ * _adapt_pc_before_dedupe meta so it can be put back, and nothing is
+ * deleted.
+ */
+function adapt_duplicate_permalinks_fix_section( $groups, $meta_key ) {
+	$plan = adapt_duplicate_permalinks_plan( $groups, $meta_key );
+	$ok   = array_filter( $plan, function ( $e ) {
+		return 'ok' === $e['status'];
+	} );
+
+	echo '<h2>Fix plan</h2>';
+	echo '<p>' . count( $plan ) . ' items in real clashes are not the keeper. <strong>' . count( $ok ) . '</strong> can be given their own address now; the rest are listed with the reason they are left alone.</p>';
+
+	if ( isset( $_POST['adapt_dedupe_nonce'] ) ) {
+		if ( wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_dedupe_nonce'] ) ), 'adapt_dedupe_permalinks' ) && ! empty( $_POST['adapt_dedupe_confirm'] ) ) {
+			$done = 0;
+			foreach ( $ok as $e ) {
+				if ( '' === get_post_meta( $e['id'], '_adapt_pc_before_dedupe', true ) ) {
+					add_post_meta( $e['id'], '_adapt_pc_before_dedupe', $e['raw'], true );
+				}
+				$slash = ( '/' === substr( $e['raw'], -1 ) ) ? '/' : '';
+				update_post_meta( $e['id'], $meta_key, $e['to'] . $slash );
+				clean_post_cache( $e['id'] );
+				++$done;
+			}
+			echo '<div class="notice notice-success"><p><strong>Done.</strong> Gave ' . (int) $done . ' item(s) their own address. Previous values are saved in _adapt_pc_before_dedupe. Reload this page to see what is left.</p></div>';
+			return;
+		}
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed.</p></div>';
+	}
+
+	echo '<table class="widefat striped"><tr><th>ID</th><th>Type</th><th>Title</th><th>Shared address now</th><th>New address</th><th>Status</th></tr>';
+	foreach ( $plan as $e ) {
+		echo '<tr><td><a href="' . esc_url( get_edit_post_link( $e['id'] ) ) . '">' . (int) $e['id'] . '</a></td><td>' . esc_html( $e['type'] ) . '</td><td>' . esc_html( $e['title'] ) . '</td><td><code>' . esc_html( $e['from'] ) . '</code></td><td><code>' . esc_html( $e['to'] ) . '</code></td><td>' . esc_html( $e['status'] ) . '</td></tr>';
+	}
+	echo '</table>';
+
+	if ( $ok ) {
+		echo '<form method="post">';
+		wp_nonce_field( 'adapt_dedupe_permalinks', 'adapt_dedupe_nonce' );
+		echo '<p><label><input type="checkbox" name="adapt_dedupe_confirm" value="1" required> I understand this changes the custom permalink of ' . count( $ok ) . ' item(s) on THIS site. Previous values are kept and nothing is deleted.</label></p>';
+		submit_button( 'Give these ' . count( $ok ) . ' items their own address' );
+		echo '</form>';
+	}
+}
+
+/**
+ * Explicit 301s for old portal addresses (portal audit 2026-11-27, point 1).
+ *
+ * After the redirect clean-up and the duplicate permalink fix on staging
+ * (7 Dec 2026), these old addresses from the audit's broken-link list still
+ * landed on the wrong report or a 404, but each has a confirmed live match:
+ * the current item's title and slug match the old address exactly, and the
+ * target answers at its own address. Runs on init, before Permalinks
+ * Customizer's own redirects, so a wrong row in that plugin's table can't
+ * send these anywhere else. Exact path match only.
+ */
+function adapt_audit_redirect_map() {
+	return [
+		'applications/data-analysis/expert-presentations/embracing-the-4-pathways-to-transformation' => 'technology-modernisation/edge-presentations/embracing-the-4-pathways-to-transformation-2',
+		'applications/data-analysis/workshop-recordings/know-your-customer-the-chief-digital-officer-chief-data-officer' => 'technology-modernisation/analyst-market-briefings/know-your-customer-the-chief-digital-officer-chief-data-officer',
+		'applications/top-emerging-technologies/case-studies/case-study-how-carsales-is-using-ai-to-evolve-the-customer-buying-journey-and-corner-a-global-market' => 'technology-modernisation/case-studies/case-study-how-carsales-is-using-ai-to-evolve-the-customer-buying-journey-and-corner-a-global-market',
+		'data-ai/culture-literacy/data-insights/the-importance-of-data-driven-mindsets-amongst-executive-leadership' => 'ai-innovation/market-narratives/the-importance-of-data-driven-mindsets-amongst-executive-leadership-2',
+		'data-ai/data-storage-management-and-governance/case-studies/case-study-how-to-become-insights-driven' => 'data-platforms-strategy/case-studies/case-study-how-to-become-insights-driven',
+		'digital-transformation/digital-workplace/case-studies/how-northern-beaches-council-is-hitting-esg-goals-and-building-a-resilient-and-trustworthy-community' => 'technology-modernisation/case-studies/how-northern-beaches-council-is-hitting-esg-goals-and-building-a-resilient-and-trustworthy-community',
+		'digital-transformation/strategies-processes/workshop-recordings/know-your-customer-what-are-local-cios-prioritising-in-2024' => 'technology-modernisation/analyst-market-briefings/know-your-customer-what-are-local-cios-prioritising-in-2024',
+		'finance/relationships/case-studies/use-connected-evolutionary-business-value-mapping-to-improve-it-prioritisation' => 'finance-transformation/case-studies/use-connected-evolutionary-business-value-mapping-to-improve-it-prioritisation',
+		'finance/strategies-processes/market-trend-reports/how-can-australian-cfos-enable-modernisation-and-lead-business-change-in-2023-2' => 'finance-transformation/market-trend-reports/how-can-australian-cfos-enable-modernisation-and-lead-business-change-in-2023',
+		'finance/strategies-processes/workshop-recordings/know-your-customer-how-to-influence-the-cfo-for-sales-and-marketing-leaders' => 'finance-transformation/analyst-market-briefings/know-your-customer-how-to-influence-the-cfo-for-sales-and-marketing-leaders',
+		'security/strategies-processes/expert-presentations/competing-on-experience-the-journey-to-frictionless-security' => 'security-risk/edge-presentations/competing-on-experience-the-journey-to-frictionless-security-2',
+		'security/strategies-processes/workshop-recordings/know-your-customer-2024-a-nz-security-ciso-insights' => 'security-risk/analyst-market-briefings/know-your-customer-2024-a-nz-security-ciso-insights',
+		'strategic-business-initiatives/top-10-strategic-priorities/community-interviews/former-cia-ciso-william-macmillan-warns-australian-organisations-not-to-delay-cyber-essentials' => 'executive-leadership-strategy/community-interviews/former-cia-ciso-william-macmillan-warns-australian-organisations-not-to-delay-cyber-essentials',
+		'strategic-business-initiatives/top-10-strategic-priorities/community-interviews/maybe-only-the-occasional-exceptional-ai-project-needs-to-work-out-evolved-ais-dr-michael-kollo' => 'executive-leadership-strategy/community-interviews/maybe-only-the-occasional-exceptional-ai-project-needs-to-work-out-evolved-ais-dr-michael-kollo',
+		'strategic-business-initiatives/top-10-strategic-priorities/expert-presentations/mit-research-why-top-performing-companies-focus-on-customer-domains-not-industries' => 'executive-leadership-strategy/edge-presentations/mit-research-why-top-performing-companies-focus-on-customer-domains-not-industries-mit-research-why-top-performing-companies-focus-on-customer-domains-not-industries',
+		'strategic-business-initiatives/top-10-strategic-priorities/gtm-insights/ai-hype-leading-to-unfufilled-promises-and-low-returns-but-were-still-in-the-early-stages-david-heacock' => 'executive-leadership-strategy/gtm-insights/ai-hype-leading-to-unfufilled-promises-and-low-returns-but-were-still-in-the-early-stages-david-heacock',
+		'data-ai/data-storage-management-and-governance/data-insights/adapts-essential-8-regulatory-imperatives-for-2024-25' => 'data-platforms-strategy/data-insights/adapts-essential-8-regulatory-imperatives-for-2024-25',
+		'strategic-business-initiatives/it-organisation-models/best-practices/adapts-connected-collective-how-can-australian-executives-overcome-the-barriers-to-building-and-maintaining-market-advantage' => 'executive-leadership-strategy/community-intelligence-reports/adapts-connected-collective-how-can-australian-executives-overcome-the-barriers-to-building-and-maintaining-market-advantage',
+		'strategic-business-initiatives/top-10-strategic-priorities/community-interviews/ai-should-augment-not-replace-roles-quts-professor-marek-kowalkiewicz' => 'executive-leadership-strategy/community-interviews/ai-should-augment-not-replace-roles-quts-professor-marek-kowalkiewicz',
+		'strategic-business-initiatives/top-10-strategic-priorities/community-interviews/boards-still-viewing-cyber-as-somebody-elses-problem-revio-cyber-securitys-john-baird' => 'executive-leadership-strategy/gtm-insights/boards-still-viewing-cyber-as-somebody-elses-problem-revio-cyber-securitys-john-baird',
+	];
+}
+
+function adapt_apply_audit_redirect_map() {
+	if ( is_admin() || wp_doing_ajax() || 'GET' !== ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+		return;
+	}
+	$path = wp_parse_url( (string) ( $_SERVER['REQUEST_URI'] ?? '' ), PHP_URL_PATH );
+	if ( ! $path ) {
+		return;
+	}
+	$key = strtolower( trim( rawurldecode( $path ), '/' ) );
+	$map = adapt_audit_redirect_map();
+	if ( ! isset( $map[ $key ] ) ) {
+		return;
+	}
+	wp_safe_redirect( home_url( '/' . $map[ $key ] ), 301, 'ADAPT audit map' );
+	exit;
+}
+add_action( 'init', 'adapt_apply_audit_redirect_map', 1 );
+
+/**
+ * Temporary admin tool: gated download links that don't point at a
+ * protected file (portal audit 2026-11-27, download faults P-0607/P-0609).
+ *
+ * 7 Dec 2026: those two items' download_url held the address of the PDF's
+ * media library page (e.g. /adapt-research-market-trend-report-...), not
+ * the PDF itself. The download handler could not resolve it to a file, so
+ * the button returned the web page, and because the file was never
+ * relocated the PDF stayed publicly downloadable at its normal uploads
+ * address. This page lists every published item with the same problem,
+ * plus items whose download file is still sitting in the public uploads
+ * folder, and on a confirmed POST points each media-page link at its file
+ * and runs the existing relocation (adapt_relocate_gated_downloads()) so
+ * the file moves into protected-reports.
+ */
+add_action( 'admin_menu', function () {
+	add_management_page(
+		'Download Links Audit (temp)',
+		'Download Links Audit (temp)',
+		'manage_options',
+		'adapt-download-links-audit',
+		'adapt_download_links_audit_page'
+	);
+} );
+
+function adapt_download_links_audit_rows() {
+	global $wpdb;
+	$home = untrailingslashit( home_url() );
+	$rows = $wpdb->get_results(
+		"SELECT pm.meta_id, pm.post_id, pm.meta_key, pm.meta_value FROM {$wpdb->postmeta} pm
+		JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+		WHERE p.post_status = 'publish' AND p.post_type NOT IN ( 'revision', 'acf-field', 'acf-field-group' )
+		AND pm.meta_key LIKE '%download_url' AND pm.meta_key NOT LIKE '\\_%' AND pm.meta_value LIKE 'http%'"
+	);
+	$out = [];
+	foreach ( $rows as $r ) {
+		$value = trim( $r->meta_value );
+		$entry = [
+			'row'    => $r,
+			'status' => '',
+			'file'   => '',
+		];
+		if ( false !== strpos( $value, '/protected-reports/' ) ) {
+			continue; // already protected.
+		}
+		if ( false !== strpos( $value, '/wp-content/uploads/' ) ) {
+			$upload_dir = wp_get_upload_dir();
+			$src        = adapt_resolve_upload_path_from_url( $value, $upload_dir );
+			if ( $src && file_exists( $src ) ) {
+				$entry['status'] = 'public file';
+			} else {
+				// The file may already have been moved into protected-reports by
+				// another field or post that pointed at the same upload, leaving
+				// this field with the old address. Repoint it when the moved copy
+				// is there.
+				$entry['status'] = 'file missing';
+				$basename        = $src ? basename( $src ) : '';
+				foreach ( $basename ? [ $basename, (int) $r->post_id . '_' . $basename ] : [] as $candidate ) {
+					if ( file_exists( $upload_dir['basedir'] . '/protected-reports/' . $candidate ) ) {
+						$entry['status'] = 'moved';
+						$entry['file']   = $upload_dir['baseurl'] . '/protected-reports/' . $candidate;
+						break;
+					}
+				}
+			}
+			$out[] = $entry;
+			continue;
+		}
+		if ( 0 !== strpos( $value, $home ) ) {
+			continue; // external link, e.g. HubSpot - not ours to move.
+		}
+		$path = trim( (string) wp_parse_url( $value, PHP_URL_PATH ), '/' );
+		$slug = basename( $path );
+		$att  = $slug ? get_posts( [
+			'name'           => $slug,
+			'post_type'      => 'attachment',
+			'post_status'    => 'inherit',
+			'posts_per_page' => 2,
+			'no_found_rows'  => true,
+		] ) : [];
+		if ( 1 === count( $att ) && get_attached_file( $att[0]->ID ) && file_exists( get_attached_file( $att[0]->ID ) ) ) {
+			$entry['status'] = 'media page';
+			$entry['file']   = wp_get_attachment_url( $att[0]->ID );
+		} else {
+			$entry['status'] = 'not a file';
+		}
+		$out[] = $entry;
+	}
+	return $out;
+}
+
+function adapt_download_links_audit_page() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	echo '<div class="wrap"><h1>Download links audit (temporary)</h1>';
+
+	$rows   = adapt_download_links_audit_rows();
+	$counts = array_count_values( wp_list_pluck( $rows, 'status' ) );
+	echo '<p>Published download links that are not in protected-reports: ' . count( $rows ) . '. ';
+	foreach ( $counts as $k => $v ) {
+		echo esc_html( $k ) . ': <strong>' . (int) $v . '</strong>. ';
+	}
+	echo '</p><p><strong>media page</strong> = points at a media library page whose file exists (fixable). <strong>public file</strong> = a real file still in public uploads (fixable by relocating). <strong>moved</strong> = the file is already in protected-reports but this field still has the old address (fixable by repointing). <strong>file missing</strong> / <strong>not a file</strong> = needs the report file re-uploaded.</p>';
+
+	$fixable_posts = [];
+	foreach ( $rows as $e ) {
+		if ( in_array( $e['status'], [ 'media page', 'public file', 'moved' ], true ) ) {
+			$fixable_posts[ (int) $e['row']->post_id ] = true;
+		}
+	}
+
+	if ( isset( $_POST['adapt_dlfix_nonce'] ) ) {
+		if ( wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_dlfix_nonce'] ) ), 'adapt_dlfix' ) && ! empty( $_POST['adapt_dlfix_confirm'] ) ) {
+			foreach ( $rows as $e ) {
+				if ( in_array( $e['status'], [ 'media page', 'moved' ], true ) ) {
+					add_post_meta( (int) $e['row']->post_id, '_adapt_dl_before_fix', wp_slash( $e['row']->meta_key . '|' . $e['row']->meta_value ) );
+					update_post_meta( (int) $e['row']->post_id, $e['row']->meta_key, wp_slash( $e['file'] ) );
+				}
+			}
+			foreach ( array_keys( $fixable_posts ) as $pid ) {
+				adapt_relocate_gated_downloads( $pid );
+				clean_post_cache( $pid );
+			}
+			echo '<div class="notice notice-success"><p><strong>Done.</strong> Processed ' . count( $fixable_posts ) . ' item(s). Reload this page to see what is left.</p></div></div>';
+			return;
+		}
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed.</p></div>';
+	}
+
+	echo '<table class="widefat striped"><tr><th>ID</th><th>Title</th><th>Field</th><th>Current value</th><th>Status</th><th>File found</th></tr>';
+	foreach ( $rows as $e ) {
+		$r = $e['row'];
+		echo '<tr><td><a href="' . esc_url( get_edit_post_link( $r->post_id ) ) . '">' . (int) $r->post_id . '</a></td><td>' . esc_html( get_the_title( $r->post_id ) ) . '</td><td><code>' . esc_html( $r->meta_key ) . '</code></td><td><code>' . esc_html( $r->meta_value ) . '</code></td><td>' . esc_html( $e['status'] ) . '</td><td><code>' . esc_html( $e['file'] ) . '</code></td></tr>';
+	}
+	echo '</table>';
+
+	if ( $fixable_posts ) {
+		echo '<form method="post">';
+		wp_nonce_field( 'adapt_dlfix', 'adapt_dlfix_nonce' );
+		echo '<p><label><input type="checkbox" name="adapt_dlfix_confirm" value="1" required> I understand this points media-page and moved links at their file and moves the files for ' . count( $fixable_posts ) . ' item(s) into protected-reports on THIS site. Previous values are kept in _adapt_dl_before_fix.</label></p>';
+		submit_button( 'Fix ' . count( $fixable_posts ) . ' item(s)' );
+		echo '</form>';
+	}
+	adapt_hidden_download_section();
+	echo '</div>';
+}
+
+/**
+ * Hidden downloads (audit P-0608). Some posts still carry post_layout_type =
+ * slide-layout from an older field setup. The edit screen no longer shows
+ * that field or the slide preview module, so editors attach the report to
+ * preview_module, but single-post.php still renders the empty slide preview
+ * and the page shows no download button. Clearing the stale layout value
+ * lets the page render preview_module with its download. Only posts in a
+ * content type that renders preview_module are listed.
+ */
+function adapt_hidden_download_rows() {
+	global $wpdb;
+	$ids = $wpdb->get_col(
+		"SELECT p.ID FROM {$wpdb->posts} p
+		JOIN {$wpdb->postmeta} lt ON lt.post_id = p.ID AND lt.meta_key = 'post_layout_type' AND lt.meta_value = 'slide-layout'
+		JOIN {$wpdb->postmeta} pd ON pd.post_id = p.ID AND pd.meta_key = 'preview_module_0_download' AND pd.meta_value <> ''
+		LEFT JOIN {$wpdb->postmeta} sd ON sd.post_id = p.ID AND sd.meta_key = 'slide_preview_module_0_download'
+		WHERE p.post_status = 'publish' AND p.post_type = 'post' AND ( sd.meta_value IS NULL OR sd.meta_value = '' )"
+	);
+	$out = [];
+	foreach ( $ids as $id ) {
+		$file = get_attached_file( (int) get_post_meta( $id, 'preview_module_0_download', true ) );
+		if ( $file && file_exists( $file ) && has_term( [ 'data-insights', 'market-narratives', 'persona-profiles' ], 'filter-types', $id ) ) {
+			$out[ (int) $id ] = basename( $file );
+		}
+	}
+	return $out;
+}
+
+function adapt_hidden_download_section() {
+	$rows = adapt_hidden_download_rows();
+	echo '<h2>Download attached but not shown</h2><p>Posts whose report is attached in the preview module but whose page shows the old slide preview with no download button: <strong>' . count( $rows ) . '</strong>.</p>';
+
+	if ( isset( $_POST['adapt_hiddendl_nonce'] ) ) {
+		if ( wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_hiddendl_nonce'] ) ), 'adapt_hiddendl' ) && ! empty( $_POST['adapt_hiddendl_confirm'] ) ) {
+			foreach ( array_keys( $rows ) as $id ) {
+				add_post_meta( $id, '_adapt_dl_before_fix', 'post_layout_type|slide-layout' );
+				delete_post_meta( $id, 'post_layout_type' );
+				clean_post_cache( $id );
+				if ( function_exists( 'rocket_clean_post' ) ) {
+					rocket_clean_post( $id );
+				}
+			}
+			echo '<div class="notice notice-success"><p><strong>Done.</strong> Cleared the old slide layout on ' . count( $rows ) . ' post(s). The previous value is kept in _adapt_dl_before_fix.</p></div>';
+			return;
+		}
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed.</p></div>';
+	}
+
+	if ( ! $rows ) {
+		return;
+	}
+	echo '<table class="widefat striped"><tr><th>ID</th><th>Title</th><th>Attached report</th></tr>';
+	foreach ( $rows as $id => $file ) {
+		echo '<tr><td><a href="' . esc_url( get_edit_post_link( $id ) ) . '">' . (int) $id . '</a></td><td><a href="' . esc_url( get_permalink( $id ) ) . '">' . esc_html( get_the_title( $id ) ) . '</a></td><td><code>' . esc_html( $file ) . '</code></td></tr>';
+	}
+	echo '</table><form method="post">';
+	wp_nonce_field( 'adapt_hiddendl', 'adapt_hiddendl_nonce' );
+	echo '<p><label><input type="checkbox" name="adapt_hiddendl_confirm" value="1" required> I understand this clears the old slide layout setting on ' . count( $rows ) . ' post(s) on THIS site so the attached report shows. The previous value is kept.</label></p>';
+	submit_button( 'Show the download on ' . count( $rows ) . ' post(s)' );
+	echo '</form>';
+}
+
+/**
+ * Temporary admin tool: replace dead external links found by the portal
+ * audit (2026-11-27, point 2) with a current source.
+ *
+ * Each entry below is a dead link from the audit's Platform issues tab
+ * and a replacement checked live on 7 Dec 2026 (mostly the same article at
+ * its new home, e.g. CRN Australia is now techpartner.news). The audit
+ * truncated some long addresses, so most entries match on the start of the
+ * address. Links with no current source are not in this list - removing
+ * them is left to ADAPT.
+ *
+ * The page previews every match in published post content and in plain
+ * (non-serialised) custom fields. A confirmed POST swaps the href only,
+ * writing directly so no other save hooks run, and records each change in
+ * the _adapt_linkfix_log meta so it can be reversed.
+ */
+function adapt_audit_link_replacements() {
+	return [
+		// [ regex for the old href, replacement URL, audit IDs ].
+		[ '#^https?://(www\.)?crn\.com\.au/news/brisbanes-max-kelsen-secures-data-platform-trial-with-peter-ma#i', 'https://www.techpartner.news/news/brisbanes-max-kelsen-secures-data-platform-trial-with-peter-maccallum-cancer-centre-587740', 'P-0682' ],
+		[ '#^https?://(www\.)?crn\.com\.au/feature/carsales-uses-ai-amazon-web-services-to-drive-innovation-48#i', 'https://www.techpartner.news/feature/carsales-uses-ai-amazon-web-services-to-drive-innovation-487036', 'P-0708' ],
+		[ '#^https?://assets\.kpmg\.com/content/dam/kpmg/au/pdf/2025/trust-in-ai-global-insights-2025-full#i', 'https://kpmg.com/au/en/insights/artificial-intelligence-ai/trust-in-ai-global-insights-2025.html', 'P-0683' ],
+		[ '#^https?://(www\.)?imasons\.org/geekism/a-new-methodology/?$#i', 'https://www.datacenterknowledge.com/business/why-ebay-s-digital-service-efficiency-changes-the-game', 'P-0686, P-0691, P-0700, P-0711' ],
+		[ '#^https?://(www\.)?allens\.com\.au/globalassets/pdfs/insights/data-privacy/data-retention-and-destr#i', 'https://allens.com.au/insights-news/insights/2023/04/designing-and-implementing-a-data-retention-and-destruction-program-updates-in-2023', 'P-0698, P-0706' ],
+		[ '#^https?://(www\.)?legal500\.com/c/australia/data-protection/?$#i', 'https://www.legal500.com/c/australia/data-protection-and-cyber-security', 'P-0699' ],
+		[ '#^https?://(www\.)?skynews\.com\.au/business/tech-and-innovation/crowdstrike-president-michael-sent#i', 'https://aapnews.aap.com.au/news/it-outage-compensation-talk-inevitable-crowdstrike', 'P-0705' ],
+		[ '#^https?://(www\.)?airsgroup\.ai/artificial-intelligence-governance/?$#i', 'https://ai.wharton.upenn.edu/artificial-intelligence-risk-governance/', 'P-0707' ],
+	];
+}
+
+add_action( 'admin_menu', function () {
+	add_management_page(
+		'Audit Link Replacements (temp)',
+		'Audit Link Replacements (temp)',
+		'manage_options',
+		'adapt-audit-link-replacements',
+		'adapt_audit_link_replacements_page'
+	);
+} );
+
+/**
+ * Find every href in $text that matches one of the replacement rules.
+ *
+ * @return array[] [ old href, new href, audit IDs ].
+ */
+function adapt_audit_link_matches( $text ) {
+	$found = [];
+	if ( ! preg_match_all( '#href\s*=\s*(["\'])(https?://[^"\']+)\1#i', (string) $text, $m ) ) {
+		return $found;
+	}
+	foreach ( array_unique( $m[2] ) as $href ) {
+		foreach ( adapt_audit_link_replacements() as $rule ) {
+			if ( preg_match( $rule[0], html_entity_decode( $href ) ) ) {
+				$found[] = [ $href, $rule[1], $rule[2] ];
+				break;
+			}
+		}
+	}
+	return $found;
+}
+
+function adapt_audit_link_replacements_page() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	global $wpdb;
+	echo '<div class="wrap"><h1>Audit link replacements (temporary)</h1>';
+
+	$domains = [ 'crn.com.au', 'assets.kpmg.com', 'imasons.org', 'allens.com.au', 'legal500.com', 'skynews.com.au', 'airsgroup.ai' ];
+	$like    = implode( ' OR ', array_map( function ( $d ) use ( $wpdb ) {
+		return $wpdb->prepare( 'x LIKE %s', '%' . $wpdb->esc_like( $d ) . '%' );
+	}, $domains ) );
+
+	$targets = [];
+	$posts   = $wpdb->get_results( "SELECT ID, post_content FROM {$wpdb->posts} WHERE post_status = 'publish' AND post_type NOT IN ( 'revision', 'acf-field', 'acf-field-group' ) AND ( " . str_replace( 'x LIKE', 'post_content LIKE', $like ) . ' )' );
+	foreach ( $posts as $p ) {
+		$matches = adapt_audit_link_matches( $p->post_content );
+		if ( $matches ) {
+			$targets[] = [ 'kind' => 'content', 'id' => (int) $p->ID, 'meta_id' => 0, 'key' => 'post_content', 'text' => $p->post_content, 'matches' => $matches ];
+		}
+	}
+	$metas = $wpdb->get_results( "SELECT pm.meta_id, pm.post_id, pm.meta_key, pm.meta_value FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE p.post_status = 'publish' AND pm.meta_key NOT LIKE '\\_%' AND ( " . str_replace( 'x LIKE', 'pm.meta_value LIKE', $like ) . ' )' );
+	foreach ( $metas as $mrow ) {
+		if ( is_serialized( $mrow->meta_value ) ) {
+			continue;
+		}
+		$matches = adapt_audit_link_matches( $mrow->meta_value );
+		if ( $matches ) {
+			$targets[] = [ 'kind' => 'meta', 'id' => (int) $mrow->post_id, 'meta_id' => (int) $mrow->meta_id, 'key' => $mrow->meta_key, 'text' => $mrow->meta_value, 'matches' => $matches ];
+		}
+	}
+
+	$total = 0;
+	foreach ( $targets as $t ) {
+		$total += count( $t['matches'] );
+	}
+	echo '<p><strong>' . (int) $total . '</strong> dead links found in ' . count( $targets ) . ' field(s) across ' . count( array_unique( wp_list_pluck( $targets, 'id' ) ) ) . ' item(s).</p>';
+
+	if ( isset( $_POST['adapt_linkfix_nonce'] ) ) {
+		if ( wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_linkfix_nonce'] ) ), 'adapt_linkfix' ) && ! empty( $_POST['adapt_linkfix_confirm'] ) ) {
+			$done = 0;
+			foreach ( $targets as $t ) {
+				$new_text = $t['text'];
+				foreach ( $t['matches'] as $mt ) {
+					$new_text = str_replace( [ '"' . $mt[0] . '"', "'" . $mt[0] . "'" ], [ '"' . $mt[1] . '"', "'" . $mt[1] . "'" ], $new_text );
+					add_post_meta( $t['id'], '_adapt_linkfix_log', $t['key'] . '|' . $mt[0] . '|' . $mt[1] );
+					++$done;
+				}
+				if ( 'content' === $t['kind'] ) {
+					$wpdb->update( $wpdb->posts, [ 'post_content' => $new_text ], [ 'ID' => $t['id'] ] );
+				} else {
+					$wpdb->update( $wpdb->postmeta, [ 'meta_value' => $new_text ], [ 'meta_id' => $t['meta_id'] ] );
+					wp_cache_delete( $t['id'], 'post_meta' );
+				}
+				clean_post_cache( $t['id'] );
+			}
+			echo '<div class="notice notice-success"><p><strong>Done.</strong> Replaced ' . (int) $done . ' link(s). Each change is logged in _adapt_linkfix_log on its item.</p></div></div>';
+			return;
+		}
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed.</p></div>';
+	}
+
+	echo '<table class="widefat striped"><tr><th>ID</th><th>Title</th><th>Field</th><th>Dead link</th><th>Replacement</th><th>Audit</th></tr>';
+	foreach ( $targets as $t ) {
+		foreach ( $t['matches'] as $mt ) {
+			echo '<tr><td><a href="' . esc_url( get_edit_post_link( $t['id'] ) ) . '">' . (int) $t['id'] . '</a></td><td>' . esc_html( get_the_title( $t['id'] ) ) . '</td><td><code>' . esc_html( $t['key'] ) . '</code></td><td><code>' . esc_html( $mt[0] ) . '</code></td><td><code>' . esc_html( $mt[1] ) . '</code></td><td>' . esc_html( $mt[2] ) . '</td></tr>';
+		}
+	}
+	echo '</table>';
+
+	if ( $total ) {
+		echo '<form method="post">';
+		wp_nonce_field( 'adapt_linkfix', 'adapt_linkfix_nonce' );
+		echo '<p><label><input type="checkbox" name="adapt_linkfix_confirm" value="1" required> I understand this replaces ' . (int) $total . ' link(s) on THIS site. Each change is logged so it can be reversed.</label></p>';
+		submit_button( 'Replace ' . (int) $total . ' link(s)' );
+		echo '</form>';
+	}
+	echo '</div>';
+}
+
+/**
+ * Audit Internal Links (temporary tool, audit point 1).
+ *
+ * The 27 Nov 2026 audit found 602 links inside articles pointing at old
+ * portal addresses. The redirects added since then make most of them land on
+ * the right report, but the article text still carries the old address. This
+ * tool rewrites those links to the current address, so they no longer depend
+ * on a redirect.
+ *
+ * The old-to-new list lives in includes/_audit-internal-link-map.php (paths
+ * only). Before anything is changed, every new address is checked against a
+ * published item on THIS site; addresses that do not match are skipped and
+ * listed. Only the path of each href is changed - the domain, query string
+ * and anchor are kept. The page previews every match in published post
+ * content and in plain (non-serialised) custom fields. A confirmed POST writes
+ * directly, keeps the previous field value in _adapt_intlink_backup and logs
+ * each change in _adapt_intlink_log so it can be reversed.
+ */
+add_action( 'admin_menu', function () {
+	add_management_page(
+		'Audit Internal Links (temp)',
+		'Audit Internal Links (temp)',
+		'manage_options',
+		'adapt-audit-internal-links',
+		'adapt_audit_internal_links_page'
+	);
+} );
+
+/**
+ * The old-to-new map, keyed by lowercase old path without a trailing slash.
+ */
+function adapt_audit_internal_link_map() {
+	static $map = null;
+	if ( null === $map ) {
+		$map = [];
+		$raw = include get_template_directory() . '/includes/_audit-internal-link-map.php';
+		foreach ( (array) $raw as $old => $new ) {
+			$map[ strtolower( untrailingslashit( $old ) ) ] = $new;
+		}
+	}
+	return $map;
+}
+
+/**
+ * True when $path is the permalink of a published item on this site.
+ */
+function adapt_audit_internal_target_is_live( $path ) {
+	static $cache = [];
+	$key = strtolower( untrailingslashit( $path ) );
+	if ( isset( $cache[ $key ] ) ) {
+		return $cache[ $key ];
+	}
+	$slug  = basename( $key );
+	$types = array_values( get_post_types( [ 'public' => true ] ) );
+	$ids   = get_posts( [
+		'name'             => $slug,
+		'post_type'        => $types,
+		'post_status'      => 'publish',
+		'posts_per_page'   => 10,
+		'fields'           => 'ids',
+		'suppress_filters' => true,
+	] );
+	$live = false;
+	foreach ( $ids as $id ) {
+		$link_path = strtolower( untrailingslashit( (string) wp_parse_url( get_permalink( $id ), PHP_URL_PATH ) ) );
+		if ( $link_path === $key ) {
+			$live = true;
+			break;
+		}
+	}
+	$cache[ $key ] = $live;
+	return $live;
+}
+
+/**
+ * Find every internal href in $text whose path is in the map.
+ *
+ * @return array[] [ old href, new href ].
+ */
+function adapt_audit_internal_link_matches( $text, $map, $live ) {
+	$found = [];
+	if ( ! preg_match_all( '#href\s*=\s*(["\'])(.*?)\1#is', (string) $text, $m ) ) {
+		return $found;
+	}
+	foreach ( array_unique( $m[2] ) as $href ) {
+		if ( ! preg_match( '#^((?:https?:)?//[a-z0-9.-]*adapt\.com\.au)?(/[^?\#]*)(.*)$#i', $href, $parts ) ) {
+			continue;
+		}
+		$key = strtolower( untrailingslashit( rawurldecode( $parts[2] ) ) );
+		if ( ! isset( $map[ $key ] ) || empty( $live[ $key ] ) ) {
+			continue;
+		}
+		$found[] = [ $href, $parts[1] . $map[ $key ] . $parts[3] ];
+	}
+	return $found;
+}
+
+function adapt_audit_internal_links_page() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	global $wpdb;
+	@set_time_limit( 300 );
+	echo '<div class="wrap"><h1>Audit internal links (temporary)</h1>';
+
+	$map     = adapt_audit_internal_link_map();
+	$live    = [];
+	$skipped = [];
+	foreach ( $map as $old => $new ) {
+		$live[ $old ] = adapt_audit_internal_target_is_live( $new );
+		if ( ! $live[ $old ] ) {
+			$skipped[ $old ] = $new;
+		}
+	}
+	echo '<p>' . count( $map ) . ' old addresses in the list; ' . ( count( $map ) - count( $skipped ) ) . ' have a current address that is a published item on this site. ' . count( $skipped ) . ' are skipped.</p>';
+
+	// Prefilter in SQL on the last part of each old address, then match exactly in PHP.
+	$slugs = array_unique( array_map( 'basename', array_keys( array_diff_key( $map, $skipped ) ) ) );
+	$targets = [];
+	if ( $slugs ) {
+		$like = implode( ' OR ', array_map( function ( $s ) use ( $wpdb ) {
+			return $wpdb->prepare( 'x LIKE %s', '%' . $wpdb->esc_like( $s ) . '%' );
+		}, $slugs ) );
+
+		$posts = $wpdb->get_results( "SELECT ID, post_content FROM {$wpdb->posts} WHERE post_status = 'publish' AND post_type NOT IN ( 'revision', 'acf-field', 'acf-field-group', 'nav_menu_item' ) AND ( " . str_replace( 'x LIKE', 'post_content LIKE', $like ) . ' )' );
+		foreach ( $posts as $p ) {
+			$matches = adapt_audit_internal_link_matches( $p->post_content, $map, $live );
+			if ( $matches ) {
+				$targets[] = [ 'kind' => 'content', 'id' => (int) $p->ID, 'meta_id' => 0, 'key' => 'post_content', 'text' => $p->post_content, 'matches' => $matches ];
+			}
+		}
+		unset( $posts );
+
+		$last = 0;
+		do {
+			$rows = $wpdb->get_results( $wpdb->prepare( "SELECT pm.meta_id, pm.post_id, pm.meta_key, pm.meta_value FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE pm.meta_id > %d AND p.post_status = 'publish' AND p.post_type NOT IN ( 'revision', 'acf-field', 'acf-field-group', 'nav_menu_item' ) AND pm.meta_key NOT LIKE '\\_%%' AND ( " . str_replace( [ 'x LIKE', '%' ], [ 'pm.meta_value LIKE', '%%' ], $like ) . ' ) ORDER BY pm.meta_id LIMIT 300', $last ) );
+			foreach ( $rows as $mrow ) {
+				$last = (int) $mrow->meta_id;
+				if ( is_serialized( $mrow->meta_value ) ) {
+					continue;
+				}
+				$matches = adapt_audit_internal_link_matches( $mrow->meta_value, $map, $live );
+				if ( $matches ) {
+					$targets[] = [ 'kind' => 'meta', 'id' => (int) $mrow->post_id, 'meta_id' => (int) $mrow->meta_id, 'key' => $mrow->meta_key, 'text' => $mrow->meta_value, 'matches' => $matches ];
+				}
+			}
+		} while ( count( $rows ) === 300 );
+	}
+
+	$total = 0;
+	foreach ( $targets as $t ) {
+		$total += count( $t['matches'] );
+	}
+	echo '<p><strong>' . (int) $total . '</strong> old links found in ' . count( $targets ) . ' field(s) across ' . count( array_unique( wp_list_pluck( $targets, 'id' ) ) ) . ' item(s).</p>';
+
+	if ( isset( $_POST['adapt_intlink_nonce'] ) ) {
+		if ( wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_intlink_nonce'] ) ), 'adapt_intlink' ) && ! empty( $_POST['adapt_intlink_confirm'] ) ) {
+			$done  = 0;
+			$items = [];
+			foreach ( $targets as $t ) {
+				$new_text = $t['text'];
+				foreach ( $t['matches'] as $mt ) {
+					$new_text = str_replace( [ '"' . $mt[0] . '"', "'" . $mt[0] . "'" ], [ '"' . $mt[1] . '"', "'" . $mt[1] . "'" ], $new_text );
+				}
+				if ( $new_text === $t['text'] ) {
+					continue;
+				}
+				add_post_meta( $t['id'], '_adapt_intlink_backup', wp_slash( [ 'field' => $t['key'], 'meta_id' => $t['meta_id'], 'before' => $t['text'] ] ) );
+				foreach ( $t['matches'] as $mt ) {
+					add_post_meta( $t['id'], '_adapt_intlink_log', wp_slash( $t['key'] . '|' . $mt[0] . '|' . $mt[1] ) );
+					++$done;
+				}
+				if ( 'content' === $t['kind'] ) {
+					$wpdb->update( $wpdb->posts, [ 'post_content' => $new_text ], [ 'ID' => $t['id'] ] );
+				} else {
+					$wpdb->update( $wpdb->postmeta, [ 'meta_value' => $new_text ], [ 'meta_id' => $t['meta_id'] ] );
+					wp_cache_delete( $t['id'], 'post_meta' );
+				}
+				$items[ $t['id'] ] = true;
+			}
+			foreach ( array_keys( $items ) as $id ) {
+				clean_post_cache( $id );
+				if ( function_exists( 'rocket_clean_post' ) ) {
+					rocket_clean_post( $id );
+				}
+			}
+			echo '<div class="notice notice-success"><p><strong>Done.</strong> Rewrote ' . (int) $done . ' link(s) in ' . count( $items ) . ' item(s). Previous field values are kept in _adapt_intlink_backup and each change is logged in _adapt_intlink_log.</p></div></div>';
+			return;
+		}
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed.</p></div>';
+	}
+
+	if ( $total ) {
+		echo '<form method="post">';
+		wp_nonce_field( 'adapt_intlink', 'adapt_intlink_nonce' );
+		echo '<p><label><input type="checkbox" name="adapt_intlink_confirm" value="1" required> I understand this rewrites ' . (int) $total . ' link(s) on THIS site. Previous values are kept so it can be reversed.</label></p>';
+		submit_button( 'Rewrite ' . (int) $total . ' link(s)' );
+		echo '</form>';
+	}
+
+	echo '<h2>Links to rewrite</h2><table class="widefat striped"><tr><th>ID</th><th>Title</th><th>Field</th><th>Old link</th><th>New link</th></tr>';
+	foreach ( $targets as $t ) {
+		foreach ( $t['matches'] as $mt ) {
+			echo '<tr><td><a href="' . esc_url( get_edit_post_link( $t['id'] ) ) . '">' . (int) $t['id'] . '</a></td><td>' . esc_html( get_the_title( $t['id'] ) ) . '</td><td><code>' . esc_html( $t['key'] ) . '</code></td><td><code>' . esc_html( $mt[0] ) . '</code></td><td><code>' . esc_html( $mt[1] ) . '</code></td></tr>';
+		}
+	}
+	echo '</table>';
+
+	if ( $skipped ) {
+		echo '<h2>Skipped: current address not found on this site</h2><table class="widefat striped"><tr><th>Old address</th><th>Expected current address</th></tr>';
+		foreach ( $skipped as $old => $new ) {
+			echo '<tr><td><code>' . esc_html( $old ) . '</code></td><td><code>' . esc_html( $new ) . '</code></td></tr>';
+		}
+		echo '</table>';
+	}
+	echo '</div>';
+}
+
+/**
+ * Audit Tag Proposals (temporary tool, audit points 5 to 7).
+ *
+ * Applies the rows ADAPT approved in the returned proposal workbook
+ * (Portal tag and topic corrections - proposal for review 2026-12-09.xlsx).
+ * The machine-readable version of each proposed change lives in
+ * includes/_audit-tag-proposals.php, keyed by audit ID. The workbook only
+ * supplies the decision: Approve applies the proposed change; Change applies
+ * the same kind of change with the terms written in Corrected value (by name
+ * or slug); Reject and blank rows are ignored.
+ *
+ * Upload the workbook, review the preview (every post, taxonomy, before and
+ * after, and any address change), then confirm. Changes that move a post to
+ * a new address update its Permalinks Customizer address; the old address
+ * then reaches the post through the existing old-slug redirect. Previous
+ * terms and addresses are kept in _adapt_tagfix_backup and each applied
+ * audit ID is logged in _adapt_tagfix_log.
+ */
+add_action( 'admin_menu', function () {
+	add_management_page(
+		'Audit Tag Proposals (temp)',
+		'Audit Tag Proposals (temp)',
+		'manage_options',
+		'adapt-audit-tag-proposals',
+		'adapt_audit_tag_proposals_page'
+	);
+} );
+
+function adapt_audit_tag_proposals() {
+	static $map = null;
+	if ( null === $map ) {
+		$map = (array) include get_template_directory() . '/includes/_audit-tag-proposals.php';
+	}
+	return $map;
+}
+
+/**
+ * Read one sheet of an .xlsx file into rows of [ column letter => text ].
+ */
+function adapt_read_xlsx_sheet( $file, $sheet_name ) {
+	if ( ! class_exists( 'ZipArchive' ) ) {
+		return new WP_Error( 'zip', 'ZipArchive is not available on this server.' );
+	}
+	$zip = new ZipArchive();
+	if ( true !== $zip->open( $file ) ) {
+		return new WP_Error( 'open', 'Could not open the workbook.' );
+	}
+	$workbook = $zip->getFromName( 'xl/workbook.xml' );
+	$rels     = $zip->getFromName( 'xl/_rels/workbook.xml.rels' );
+	if ( ! $workbook || ! $rels ) {
+		$zip->close();
+		return new WP_Error( 'format', 'This does not look like an Excel workbook.' );
+	}
+	$rid = '';
+	if ( preg_match_all( '#<sheet\b[^>]*>#', $workbook, $sheets ) ) {
+		foreach ( $sheets[0] as $tag ) {
+			if ( preg_match( '#name="([^"]*)"#', $tag, $n ) && html_entity_decode( $n[1], ENT_QUOTES | ENT_XML1 ) === $sheet_name && preg_match( '#r:id="([^"]*)"#', $tag, $r ) ) {
+				$rid = $r[1];
+			}
+		}
+	}
+	$target = '';
+	if ( $rid && preg_match_all( '#<Relationship\b[^>]*>#', $rels, $rel_tags ) ) {
+		foreach ( $rel_tags[0] as $tag ) {
+			if ( false !== strpos( $tag, 'Id="' . $rid . '"' ) && preg_match( '#Target="([^"]*)"#', $tag, $t ) ) {
+				$target = ltrim( preg_replace( '#^/?xl/#', '', $t[1] ), '/' );
+			}
+		}
+	}
+	if ( ! $target ) {
+		$zip->close();
+		return new WP_Error( 'sheet', 'The workbook has no sheet called ' . $sheet_name . '.' );
+	}
+	$shared = [];
+	$ss     = $zip->getFromName( 'xl/sharedStrings.xml' );
+	if ( $ss && preg_match_all( '#<si>(.*?)</si>#s', $ss, $si ) ) {
+		foreach ( $si[1] as $s ) {
+			preg_match_all( '#<t\b[^>]*>(.*?)</t>#s', $s, $ts );
+			$shared[] = html_entity_decode( implode( '', $ts[1] ), ENT_QUOTES | ENT_XML1, 'UTF-8' );
+		}
+	}
+	$xml = $zip->getFromName( 'xl/' . $target );
+	$zip->close();
+	$rows = [];
+	if ( $xml && preg_match_all( '#<row\b[^>]*>(.*?)</row>#s', $xml, $row_matches ) ) {
+		foreach ( $row_matches[1] as $row_xml ) {
+			$row = [];
+			preg_match_all( '#<c\b([^>]*?)(?:/>|>(.*?)</c>)#s', $row_xml, $cells, PREG_SET_ORDER );
+			foreach ( $cells as $c ) {
+				if ( ! preg_match( '#r="([A-Z]+)\d+"#', $c[1], $ref ) ) {
+					continue;
+				}
+				$inner = $c[2] ?? '';
+				$value = '';
+				if ( preg_match( '#t="s"#', $c[1] ) && preg_match( '#<v>(.*?)</v>#s', $inner, $v ) ) {
+					$value = $shared[ (int) $v[1] ] ?? '';
+				} elseif ( preg_match( '#t="inlineStr"#', $c[1] ) ) {
+					preg_match_all( '#<t\b[^>]*>(.*?)</t>#s', $inner, $ts );
+					$value = html_entity_decode( implode( '', $ts[1] ), ENT_QUOTES | ENT_XML1, 'UTF-8' );
+				} elseif ( preg_match( '#<v>(.*?)</v>#s', $inner, $v ) ) {
+					$value = html_entity_decode( $v[1], ENT_QUOTES | ENT_XML1, 'UTF-8' );
+				}
+				$row[ $ref[1] ] = trim( $value );
+			}
+			$rows[] = $row;
+		}
+	}
+	return $rows;
+}
+
+/**
+ * Find a term in $tax by slug or by name (case-insensitive). Knows the
+ * data-egde to data-edge slug fix (audit S-08) so either spelling works.
+ */
+function adapt_tagfix_find_term( $tax, $value ) {
+	$value = trim( (string) $value );
+	if ( '' === $value ) {
+		return null;
+	}
+	$aliases = [ 'data-egde' => 'data-edge', 'data-edge' => 'data-egde' ];
+	foreach ( array_unique( [ $value, sanitize_title( $value ), $aliases[ $value ] ?? '' ] ) as $slug ) {
+		if ( '' !== $slug ) {
+			$t = get_term_by( 'slug', $slug, $tax );
+			if ( $t ) {
+				return $t;
+			}
+		}
+	}
+	$t = get_term_by( 'name', $value, $tax );
+	if ( $t ) {
+		return $t;
+	}
+	$t = get_term_by( 'name', html_entity_decode( str_replace( '&', '&amp;', $value ) ), $tax );
+	return $t ? $t : null;
+}
+
+/**
+ * Work out every change from the stored decisions. Returns
+ * [ 'posts' => [ post_id => [ 'before' => [tax => slugs], 'after' => [tax => slugs], 'audit' => ids, 'address' => [from, to] ] ], 'skipped' => [ [ audit id, reason ] ] ].
+ */
+function adapt_tagfix_plan( $decisions ) {
+	global $wpdb;
+	$map     = adapt_audit_tag_proposals();
+	$posts   = [];
+	$skipped = [];
+	ksort( $decisions );
+	foreach ( $decisions as $aid => $d ) {
+		$decision = strtolower( $d['decision'] );
+		if ( ! in_array( $decision, [ 'approve', 'change' ], true ) ) {
+			continue;
+		}
+		if ( ! isset( $map[ $aid ] ) ) {
+			$skipped[] = [ $aid, 'No machine-readable change for this row; apply it by hand.' ];
+			continue;
+		}
+		$row  = $map[ $aid ];
+		$pid  = (int) $row['post'];
+		$post = get_post( $pid );
+		if ( ! $post || 'publish' !== $post->post_status ) {
+			$skipped[] = [ $aid, 'Post ' . $pid . ' is not a published item on this site.' ];
+			continue;
+		}
+		$ops = $row['ops'];
+		if ( 'change' === $decision ) {
+			$first = null;
+			foreach ( $ops as $op ) {
+				if ( isset( $op['tax'] ) ) {
+					$first = $op;
+					break;
+				}
+			}
+			if ( ! $first || count( $ops ) > 1 ) {
+				$skipped[] = [ $aid, 'Change on a row with more than one part (or nothing to change); apply it by hand: ' . $d['corrected'] ];
+				continue;
+			}
+			// Term names can contain commas (e.g. Data, AI & Analytics Leaders),
+			// so swap those for their slug before splitting the list.
+			$corrected = (string) $d['corrected'];
+			$all_terms = get_terms( [ 'taxonomy' => $first['tax'], 'hide_empty' => false ] );
+			foreach ( is_wp_error( $all_terms ) ? [] : $all_terms as $t ) {
+				$name = html_entity_decode( $t->name, ENT_QUOTES, 'UTF-8' );
+				if ( false !== strpos( $name, ',' ) ) {
+					$corrected = str_ireplace( $name, $t->slug, $corrected );
+				}
+			}
+			$terms = array_filter( array_map( 'trim', preg_split( '#[,;]#', $corrected ) ) );
+			$ops   = [ [ 'tax' => $first['tax'], 'op' => $first['op'], 'terms' => $terms ] ];
+		}
+		if ( ! isset( $posts[ $pid ] ) ) {
+			$posts[ $pid ] = [ 'before' => [], 'after' => [], 'audit' => [], 'address' => null ];
+		}
+		$ok      = true;
+		$pending = $posts[ $pid ]['after'];
+		foreach ( $ops as $op ) {
+			if ( 'noop' === $op['op'] ) {
+				continue;
+			}
+			$tax = $op['tax'];
+			if ( ! taxonomy_exists( $tax ) ) {
+				$skipped[] = [ $aid, 'Taxonomy ' . $tax . ' does not exist on this site.' ];
+				$ok        = false;
+				break;
+			}
+			if ( ! isset( $posts[ $pid ]['before'][ $tax ] ) ) {
+				$current = wp_get_object_terms( $pid, $tax, [ 'fields' => 'slugs' ] );
+				$posts[ $pid ]['before'][ $tax ] = is_wp_error( $current ) ? [] : $current;
+			}
+			if ( ! isset( $pending[ $tax ] ) ) {
+				$pending[ $tax ] = $posts[ $pid ]['before'][ $tax ];
+			}
+			$slugs = [];
+			foreach ( $op['terms'] as $value ) {
+				$t = adapt_tagfix_find_term( $tax, $value );
+				if ( ! $t ) {
+					$skipped[] = [ $aid, 'No ' . $tax . ' term called ' . $value . ' on this site.' ];
+					$ok        = false;
+					break 2;
+				}
+				$slugs[] = $t->slug;
+			}
+			if ( 'set' === $op['op'] ) {
+				$pending[ $tax ] = $slugs;
+			} elseif ( 'add' === $op['op'] ) {
+				$pending[ $tax ] = array_values( array_unique( array_merge( $pending[ $tax ], $slugs ) ) );
+			} elseif ( 'remove' === $op['op'] ) {
+				$pending[ $tax ] = array_values( array_diff( $pending[ $tax ], $slugs ) );
+			}
+		}
+		if ( $ok ) {
+			$posts[ $pid ]['after']   = $pending;
+			$posts[ $pid ]['audit'][] = $aid;
+		}
+	}
+
+	// Address changes for posts whose URL topic or content type changed.
+	$taken = [];
+	foreach ( $wpdb->get_results( "SELECT pm.post_id, LOWER( TRIM( BOTH '/' FROM pm.meta_value ) ) AS v FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE pm.meta_key = 'permalink_customizer' AND pm.meta_value <> '' AND p.post_status = 'publish'" ) as $r ) {
+		$taken[ $r->v ][ (int) $r->post_id ] = true;
+	}
+	$first_by_name = function ( $tax, $slugs ) {
+		$names = [];
+		foreach ( $slugs as $s ) {
+			$t = get_term_by( 'slug', $s, $tax );
+			if ( $t ) {
+				$names[ $t->slug ] = $t->name;
+			}
+		}
+		asort( $names, SORT_NATURAL | SORT_FLAG_CASE );
+		return (string) key( $names );
+	};
+	foreach ( $posts as $pid => &$p ) {
+		foreach ( $p['after'] as $tax => $slugs ) {
+			$before = $p['before'][ $tax ];
+			sort( $before );
+			sort( $slugs );
+			if ( $before === $slugs ) {
+				unset( $p['after'][ $tax ] );
+			}
+		}
+		if ( 'post' !== get_post_type( $pid ) || ( ! isset( $p['after']['url-topic'] ) && ! isset( $p['after']['filter-types'] ) ) ) {
+			continue;
+		}
+		$current = trim( (string) get_post_meta( $pid, 'permalink_customizer', true ), '/' );
+		$slug    = get_post_field( 'post_name', $pid );
+		$old     = $first_by_name( 'url-topic', $p['before']['url-topic'] ?? wp_get_object_terms( $pid, 'url-topic', [ 'fields' => 'slugs' ] ) ) . '/' . $first_by_name( 'filter-types', $p['before']['filter-types'] ?? wp_get_object_terms( $pid, 'filter-types', [ 'fields' => 'slugs' ] ) ) . '/' . $slug;
+		$new     = $first_by_name( 'url-topic', $p['after']['url-topic'] ?? ( $p['before']['url-topic'] ?? wp_get_object_terms( $pid, 'url-topic', [ 'fields' => 'slugs' ] ) ) ) . '/' . $first_by_name( 'filter-types', $p['after']['filter-types'] ?? ( $p['before']['filter-types'] ?? wp_get_object_terms( $pid, 'filter-types', [ 'fields' => 'slugs' ] ) ) ) . '/' . $slug;
+		if ( strtolower( $new ) === strtolower( $current ) ) {
+			continue;
+		}
+		if ( strtolower( $current ) !== strtolower( $old ) ) {
+			$p['address'] = [ $current, $new, 'left as is (the current address does not follow the usual pattern)' ];
+		} elseif ( preg_match( '#(^/|//|/$)#', $new ) ) {
+			$p['address'] = [ $current, $new, 'left as is (missing URL topic or content type)' ];
+		} elseif ( isset( $taken[ strtolower( $new ) ] ) && array_diff_key( $taken[ strtolower( $new ) ], [ $pid => true ] ) ) {
+			$p['address'] = [ $current, $new, 'left as is (the new address is already used)' ];
+		} else {
+			$p['address']                    = [ $current, $new, 'ok' ];
+			$taken[ strtolower( $new ) ][ $pid ] = true;
+		}
+	}
+	unset( $p );
+	$posts = array_filter( $posts, function ( $p ) {
+		return $p['after'] || ( $p['address'] && 'ok' === $p['address'][2] );
+	} );
+	return [ 'posts' => $posts, 'skipped' => $skipped ];
+}
+
+function adapt_audit_tag_proposals_page() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	$key = 'adapt_tagfix_decisions_' . get_current_user_id();
+	echo '<div class="wrap"><h1>Audit tag proposals (temporary)</h1>';
+	echo '<p>Applies the rows marked Approve or Change in the returned proposal workbook. ' . count( adapt_audit_tag_proposals() ) . ' rows have a machine-readable change.</p>';
+
+	// Step 1: upload.
+	if ( isset( $_POST['adapt_tagfix_upload_nonce'] ) ) {
+		if ( ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_tagfix_upload_nonce'] ) ), 'adapt_tagfix_upload' ) || empty( $_FILES['adapt_tagfix_file']['tmp_name'] ) ) {
+			echo '<div class="notice notice-error"><p>Could not read that upload - nothing was changed.</p></div>';
+		} else {
+			$rows = adapt_read_xlsx_sheet( $_FILES['adapt_tagfix_file']['tmp_name'], 'Proposals' );
+			if ( is_wp_error( $rows ) ) {
+				echo '<div class="notice notice-error"><p>' . esc_html( $rows->get_error_message() ) . '</p></div>';
+			} else {
+				$header    = array_shift( $rows );
+				$col       = array_flip( array_map( 'strtolower', (array) $header ) );
+				$decisions = [];
+				foreach ( $rows as $r ) {
+					$aid = $r[ $col['audit id'] ?? 'A' ] ?? '';
+					if ( preg_match( '#^P-\d+$#', $aid ) ) {
+						$decisions[ $aid ] = [
+							'decision'  => $r[ $col['decision'] ?? 'N' ] ?? '',
+							'corrected' => $r[ $col['corrected value'] ?? 'O' ] ?? '',
+						];
+					}
+				}
+				set_transient( $key, $decisions, DAY_IN_SECONDS );
+				$counts = array_count_values( array_map( function ( $d ) {
+					return '' === $d['decision'] ? '(blank)' : ucfirst( strtolower( $d['decision'] ) );
+				}, $decisions ) );
+				echo '<div class="notice notice-success"><p>Read ' . count( $decisions ) . ' rows. ';
+				foreach ( $counts as $k => $v ) {
+					echo esc_html( $k ) . ': <strong>' . (int) $v . '</strong>. ';
+				}
+				echo '</p></div>';
+			}
+		}
+	}
+
+	$decisions = get_transient( $key );
+	if ( ! $decisions ) {
+		echo '<form method="post" enctype="multipart/form-data">';
+		wp_nonce_field( 'adapt_tagfix_upload', 'adapt_tagfix_upload_nonce' );
+		echo '<p><input type="file" name="adapt_tagfix_file" accept=".xlsx" required></p>';
+		submit_button( 'Upload and preview' );
+		echo '</form></div>';
+		return;
+	}
+
+	$plan = adapt_tagfix_plan( $decisions );
+
+	// Step 3: apply.
+	if ( isset( $_POST['adapt_tagfix_apply_nonce'] ) ) {
+		if ( wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_tagfix_apply_nonce'] ) ), 'adapt_tagfix_apply' ) && ! empty( $_POST['adapt_tagfix_confirm'] ) ) {
+			$moved = 0;
+			foreach ( $plan['posts'] as $pid => $p ) {
+				$backup = [ 'time' => current_time( 'mysql' ), 'audit' => $p['audit'], 'terms' => array_intersect_key( $p['before'], $p['after'] ) ];
+				if ( $p['address'] && 'ok' === $p['address'][2] ) {
+					$backup['permalink_customizer'] = get_post_meta( $pid, 'permalink_customizer', true );
+				}
+				add_post_meta( $pid, '_adapt_tagfix_backup', wp_slash( $backup ) );
+				foreach ( $p['after'] as $tax => $slugs ) {
+					wp_set_object_terms( $pid, $slugs, $tax, false );
+				}
+				if ( $p['address'] && 'ok' === $p['address'][2] ) {
+					update_post_meta( $pid, 'permalink_customizer', $p['address'][1] );
+					++$moved;
+				}
+				foreach ( $p['audit'] as $aid ) {
+					add_post_meta( $pid, '_adapt_tagfix_log', $aid );
+				}
+				clean_post_cache( $pid );
+				if ( function_exists( 'rocket_clean_post' ) ) {
+					rocket_clean_post( $pid );
+				}
+			}
+			delete_transient( $key );
+			echo '<div class="notice notice-success"><p><strong>Done.</strong> Updated ' . count( $plan['posts'] ) . ' post(s), ' . (int) $moved . ' of them moved to a new address (the old address redirects through the old-slug fallback). Previous values are kept in _adapt_tagfix_backup.</p></div></div>';
+			return;
+		}
+		echo '<div class="notice notice-error"><p>Could not verify that submission - nothing was changed.</p></div>';
+	}
+	if ( isset( $_POST['adapt_tagfix_clear'] ) && check_admin_referer( 'adapt_tagfix_clear' ) ) {
+		delete_transient( $key );
+		echo '<p>Cleared. Reload to upload another workbook.</p></div>';
+		return;
+	}
+
+	// Step 2: preview.
+	$address_ok = 0;
+	foreach ( $plan['posts'] as $p ) {
+		$address_ok += ( $p['address'] && 'ok' === $p['address'][2] ) ? 1 : 0;
+	}
+	echo '<p><strong>' . count( $plan['posts'] ) . '</strong> post(s) will change, ' . (int) $address_ok . ' of them to a new address. ' . count( $plan['skipped'] ) . ' approved row(s) are skipped (listed below).</p>';
+	if ( $plan['posts'] ) {
+		echo '<form method="post">';
+		wp_nonce_field( 'adapt_tagfix_apply', 'adapt_tagfix_apply_nonce' );
+		echo '<p><label><input type="checkbox" name="adapt_tagfix_confirm" value="1" required> I understand this changes the tags on ' . count( $plan['posts'] ) . ' post(s) on THIS site. Previous values are kept so it can be reversed.</label></p>';
+		submit_button( 'Apply ' . count( $plan['posts'] ) . ' post change(s)' );
+		echo '</form>';
+	}
+	echo '<form method="post">';
+	wp_nonce_field( 'adapt_tagfix_clear' );
+	echo '<input type="hidden" name="adapt_tagfix_clear" value="1">';
+	submit_button( 'Clear this workbook', 'secondary', 'submit', false );
+	echo '</form>';
+
+	echo '<h2>Changes</h2><table class="widefat striped"><tr><th>ID</th><th>Title</th><th>Audit rows</th><th>Taxonomy</th><th>Before</th><th>After</th></tr>';
+	foreach ( $plan['posts'] as $pid => $p ) {
+		$first = true;
+		$lines = $p['after'];
+		if ( ! $lines ) {
+			$lines = [ '' => [] ];
+		}
+		foreach ( $lines as $tax => $slugs ) {
+			echo '<tr><td>' . ( $first ? '<a href="' . esc_url( get_edit_post_link( $pid ) ) . '">' . (int) $pid . '</a>' : '' ) . '</td><td>' . ( $first ? esc_html( get_the_title( $pid ) ) : '' ) . '</td><td>' . ( $first ? esc_html( implode( ', ', $p['audit'] ) ) : '' ) . '</td><td><code>' . esc_html( $tax ) . '</code></td><td>' . esc_html( implode( ', ', $p['before'][ $tax ] ?? [] ) ) . '</td><td>' . esc_html( implode( ', ', $slugs ) ) . '</td></tr>';
+			$first = false;
+		}
+		if ( $p['address'] ) {
+			echo '<tr><td></td><td></td><td></td><td>address</td><td><code>' . esc_html( $p['address'][0] ) . '</code></td><td><code>' . esc_html( $p['address'][1] ) . '</code> ' . ( 'ok' === $p['address'][2] ? '' : '<em>' . esc_html( $p['address'][2] ) . '</em>' ) . '</td></tr>';
+		}
+	}
+	echo '</table>';
+	if ( $plan['skipped'] ) {
+		echo '<h2>Skipped</h2><table class="widefat striped"><tr><th>Audit row</th><th>Why</th></tr>';
+		foreach ( $plan['skipped'] as $s ) {
+			echo '<tr><td>' . esc_html( $s[0] ) . '</td><td>' . esc_html( $s[1] ) . '</td></tr>';
+		}
+		echo '</table>';
+	}
+	echo '</div>';
+}

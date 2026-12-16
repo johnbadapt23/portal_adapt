@@ -252,6 +252,7 @@ if (current_user_can('administrator')) {
                     <ul>                    
                         <li>
                             <?php if ($membershipType == 'free-trial') { ?>
+                                <?php $membersNameMenu = 'Home'; // sensible default if no row matches the user's membership ?>
                                 <?php if ( have_rows( 'free_trial_memberships', 'options' ) ) : ?>
                                     <?php while ( have_rows( 'free_trial_memberships', 'options' ) ) : the_row(); ?>
                                         <?php $members = get_sub_field( 'membership_id' ); ?>

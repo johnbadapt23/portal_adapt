@@ -53,6 +53,11 @@
 						// current_user_can() check when this post has no
 						// membership_ids rows of its own.
 						$members = '';
+						// $post_id / $post_slug were never set in this loop either, so
+						// every card below rendered id="" (invalid, duplicated HTML).
+						// Same pattern template-events-portal.php already uses.
+						$post_id = get_the_ID();
+						$post_slug = get_post_field( 'post_name', $post_id );
 						?>
 						<?php if ( have_rows( 'membership_ids' ) ) : ?>
 						        <?php $counter = 0; ?>
@@ -142,6 +147,11 @@
 						// current_user_can() check when this post has no
 						// membership_ids rows of its own.
 						$members = '';
+						// $post_id / $post_slug were never set in this loop either, so
+						// every card below rendered id="" (invalid, duplicated HTML).
+						// Same pattern template-events-portal.php already uses.
+						$post_id = get_the_ID();
+						$post_slug = get_post_field( 'post_name', $post_id );
 						?>
 						<?php if ( have_rows( 'membership_ids' ) ) : ?>
 						        <?php $counter = 0; ?>

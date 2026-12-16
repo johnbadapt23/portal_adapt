@@ -10,6 +10,14 @@
     // throwing an undefined-variable notice.
     $eventtype = $eventtype ?? 'no';
     $post_slug = $post_slug ?? '';
+    // Not every call site (in particular the load_featured_post AJAX
+    // handler in functions.php) has $post / $post_id in scope either -
+    // default both from the current query the same way, and reset
+    // $postTopic so a post with no persona-mapping term doesn't fall
+    // back to the previous card's term.
+    $post = $post ?? get_post();
+    $post_id = $post_id ?? get_the_ID();
+    $postTopic = null;
 
     $is_favourites = get_query_var('is_favourites', false);
     $event = 'no';
@@ -50,7 +58,7 @@
                             }
                         }
                     }?>             
-                    <span class="article-title headerXsmall text-bold text-black"><?php echo esc_html( $postTopic->name ); ?> Buyer Persona Profile</span>
+                    <?php if ( $postTopic ) : ?><span class="article-title headerXsmall text-bold text-black"><?php echo esc_html( $postTopic->name ); ?> Buyer Persona Profile</span><?php endif; ?>
                     <span class="excerpt text-black">
                         <?php echo esc_html(get_the_excerpt($post_id)); ?>
                     </span>

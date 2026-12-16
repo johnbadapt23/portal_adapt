@@ -1,4 +1,8 @@
-<?php if (yoast_get_primary_term_id('filter-types')) {
+<?php
+// Reset so a post with no filter-types term doesn't silently reuse
+// whatever $postType a previous section on the page happened to set.
+$postType = null;
+if (yoast_get_primary_term_id('filter-types')) {
     $primary_term_type_id = yoast_get_primary_term_id('filter-types');
     $postType = get_term( $primary_term_type_id );
 } else {
@@ -22,19 +26,24 @@
         <span class="rightslideCover"></span>
         <div class="slider">
             <?php
+                $tax_query = [ 'relation' => 'AND' ];
+                if ( $postType ) {
+                    // Only add the filter-types clause when a term was
+                    // actually found - querying with terms => null (the
+                    // previous behaviour when $postType was undefined)
+                    // read a warning-triggering null property access.
+                    $tax_query[] = [
+                        'taxonomy' => 'filter-types',
+                        'field'    => 'slug',
+                        'terms'    => $postType->slug,
+                    ];
+                }
                 $args = [
                     'no_found_rows'  => true,
                     'post_type'      => 'post',
                     'posts_per_page' => 6,
                     'post__not_in' => [ $post->ID ],
-                    'tax_query'      => [
-                        'relation' => 'AND',
-                        [
-                            'taxonomy' => 'filter-types',
-                            'field'    => 'slug',
-                            'terms'    => $postType -> slug
-                        ]
-                    ]
+                    'tax_query'      => $tax_query,
                 ];
 
                 $posts = new WP_Query( $args );
