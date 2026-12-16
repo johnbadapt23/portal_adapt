@@ -177,7 +177,7 @@
                                                         <ul class="resources-container">
                                                             <?php while ( have_rows( 'resource' ) ) : the_row(); ?>
                                                                 <li>
-                                                                    <a class="resource-link" href="<?php echo esc_url( get_sub_field( 'link' ) ); ?>" target="_blank" rel="noopener noreferrer"><?php echo esc_html( get_sub_field( 'title' ) ); ?></a>                                                                                                                        
+                                                                    <a class="resource-link" href="<?php echo esc_url( adapt_kyc_kit_file_url( get_the_ID(), get_sub_field( 'link' ) ) ); ?>" target="_blank" rel="noopener noreferrer"><?php echo esc_html( get_sub_field( 'title' ) ); ?></a>                                                                                                                        
                                                                 </li>
                                                             <?php endwhile; ?>
                                                         </ul>
