@@ -33,5 +33,17 @@ add_action( 'wp_loaded', function () {
 		$parts[] = str_replace( '_', '-', $name ) . ';dur=' . round( ( $t - $start ) * 1000, 1 );
 	}
 	$parts[] = 'queries;dur=' . (int) get_num_queries();
+	if ( isset( $GLOBALS['timestart'] ) ) {
+		$parts[] = 'wp-core-start;dur=' . round( ( (float) $GLOBALS['timestart'] - $start ) * 1000, 1 );
+	}
+	$parts[] = 'php-files;dur=' . count( get_included_files() );
+	$parts[] = 'memory-mb;dur=' . round( memory_get_peak_usage( true ) / 1048576, 1 );
+	$oc = function_exists( 'opcache_get_status' ) ? @opcache_get_status( false ) : false;
+	$parts[] = 'opcache;desc=' . ( is_array( $oc ) && ! empty( $oc['opcache_enabled'] ) ? 'on' : 'off' );
+	if ( is_array( $oc ) && isset( $oc['opcache_statistics'] ) ) {
+		$parts[] = 'opcache-hit-rate;dur=' . round( (float) $oc['opcache_statistics']['opcache_hit_rate'], 1 );
+		$parts[] = 'opcache-full;desc=' . ( ! empty( $oc['cache_full'] ) ? 'yes' : 'no' );
+	}
+	$parts[] = 'redis;desc=' . ( wp_using_ext_object_cache() ? 'on' : 'off' );
 	header( 'Server-Timing: ' . implode( ', ', $parts ) );
 }, PHP_INT_MAX );
