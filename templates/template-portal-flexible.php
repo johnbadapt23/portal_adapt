@@ -130,7 +130,7 @@ if( $is_agent_tester ){
 																	<?php endif; ?>
 																<?php } ?>
 
-																	<a href="/filter-types/expert-presentations/" class="topicFilterText">Expert Presentations</a>
+																	<a href="/edge-presentations/" class="topicFilterText">Edge Presentations</a>
 															</span>
 															<a href="<?php the_permalink(); ?>" class="title"><?php echo esc_html( get_the_title() ); ?></a>
 														</span>
@@ -248,7 +248,7 @@ if( $is_agent_tester ){
  		                                                                   <a href="<?php echo esc_url( $postTopic_link ); ?>" class="topicFilterText"><?php echo esc_html( $postTopic->name ); ?></a>
  		                                                                   <?php endif; ?>
  		                                                               <?php } ?>
- 		                                                               <a href="/filter-types/expert-presentations/" class="topicFilterText">Expert Presentations</a>
+ 		                                                               <a href="/edge-presentations/" class="topicFilterText">Edge Presentations</a>
 
  		                                                           </span>
  		                                                           <a href="<?php the_permalink(); ?>" class="title"><?php echo esc_html( get_the_title() ); ?></a>

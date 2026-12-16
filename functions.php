@@ -5776,6 +5776,31 @@ function adapt_audit_internal_target_is_live( $path ) {
 }
 
 /**
+ * The address to use for a mapped target on this site: the target itself when
+ * it is a published item's permalink, otherwise the permalink of the one
+ * published item with the same slug (production files some items under a
+ * different content type than staging). Empty when neither applies.
+ */
+function adapt_audit_internal_resolve_target( $path ) {
+	if ( adapt_audit_internal_target_is_live( $path ) ) {
+		return $path;
+	}
+	$ids = get_posts( [
+		'name'             => basename( strtolower( untrailingslashit( $path ) ) ),
+		'post_type'        => array_values( get_post_types( [ 'public' => true ] ) ),
+		'post_status'      => 'publish',
+		'posts_per_page'   => 2,
+		'fields'           => 'ids',
+		'suppress_filters' => true,
+	] );
+	if ( 1 !== count( $ids ) ) {
+		return '';
+	}
+	$link = (string) wp_parse_url( get_permalink( $ids[0] ), PHP_URL_PATH );
+	return $link ? untrailingslashit( $link ) : '';
+}
+
+/**
  * Find every internal href in $text whose path is in the map.
  *
  * @return array[] [ old href, new href ].
@@ -5809,13 +5834,19 @@ function adapt_audit_internal_links_page() {
 	$map     = adapt_audit_internal_link_map();
 	$live    = [];
 	$skipped = [];
+	$moved   = 0;
 	foreach ( $map as $old => $new ) {
-		$live[ $old ] = adapt_audit_internal_target_is_live( $new );
+		$resolved = adapt_audit_internal_resolve_target( $new );
+		if ( '' !== $resolved && $resolved !== $new ) {
+			$map[ $old ] = $resolved;
+			$moved++;
+		}
+		$live[ $old ] = '' !== $resolved;
 		if ( ! $live[ $old ] ) {
 			$skipped[ $old ] = $new;
 		}
 	}
-	echo '<p>' . count( $map ) . ' old addresses in the list; ' . ( count( $map ) - count( $skipped ) ) . ' have a current address that is a published item on this site. ' . count( $skipped ) . ' are skipped.</p>';
+	echo '<p>' . count( $map ) . ' old addresses in the list; ' . ( count( $map ) - count( $skipped ) ) . ' have a current address that is a published item on this site (' . (int) $moved . ' of them found at a different address on this site by their slug). ' . count( $skipped ) . ' are skipped.</p>';
 
 	// Prefilter in SQL on the last part of each old address, then match exactly in PHP.
 	$slugs = array_unique( array_map( 'basename', array_keys( array_diff_key( $map, $skipped ) ) ) );
