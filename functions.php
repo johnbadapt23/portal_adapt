@@ -1,6 +1,7 @@
 <?php
 
 // Includes
+require('includes/_staging-timing.php'); // first, so it can time the rest of the theme
 require('includes/_hooks.php');
 require('includes/_setup.php');
 require('includes/_menu.php');

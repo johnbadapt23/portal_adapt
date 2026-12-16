@@ -44,6 +44,32 @@ function adapt_redirect_logged_out_archives() {
 	}
 }
 
+/**
+ * SVG uploads are allowed (cc_mime_types() in functions.php), but an SVG can
+ * carry JavaScript that runs on this site's own domain when the file is
+ * opened. Refuse any SVG upload that contains scripts, event handlers,
+ * javascript: links or embedded HTML.
+ */
+add_filter( 'wp_handle_upload_prefilter', 'adapt_refuse_unsafe_svg' );
+add_filter( 'wp_handle_sideload_prefilter', 'adapt_refuse_unsafe_svg' );
+function adapt_refuse_unsafe_svg( $file ) {
+	$name = isset( $file['name'] ) ? strtolower( (string) $file['name'] ) : '';
+	if ( '.svg' !== substr( $name, -4 ) && '.svgz' !== substr( $name, -5 ) ) {
+		return $file;
+	}
+	$content = ( ! empty( $file['tmp_name'] ) && is_readable( $file['tmp_name'] ) ) ? (string) file_get_contents( $file['tmp_name'] ) : '';
+	if ( '.svgz' === substr( $name, -5 ) ) {
+		$decoded = function_exists( 'gzdecode' ) ? @gzdecode( $content ) : false;
+		$content = false === $decoded ? '' : $decoded;
+	}
+	$unsafe = '' === $content
+		|| preg_match( '/<\s*script\b|<\s*foreignObject\b|<\s*iframe\b|<\s*embed\b|<\s*object\b|\bon[a-z]+\s*=|javascript\s*:|data\s*:\s*text\/html|<!ENTITY/i', $content );
+	if ( $unsafe ) {
+		$file['error'] = 'This SVG contains scripts or embedded content and was not uploaded. Please export a plain SVG (no scripts) and try again.';
+	}
+	return $file;
+}
+
 // Stop advertising the pingback endpoint in page headers.
 add_filter( 'wp_headers', function ( $headers ) {
 	unset( $headers['X-Pingback'] );
