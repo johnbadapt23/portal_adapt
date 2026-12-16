@@ -225,7 +225,7 @@ return [
 	'/digital-transformation/top-emerging-technologies/workshop-recordings/creating-a-data-driven-organisation-steps-to-a-modern-data-architecture' => '/edge-presentations/',
 	'/digital-transformation/top-emerging-technologies/workshop-recordings/is-automation-the-key-to-augmenting-workforce-capability-and-enhancing-citizen-experience' => '/edge-presentations/',
 	'/ecosystem-partners/dr-michael-kollo' => '/dr-michael-g-kollo/',
-	'/evr/' => '/executive-leadership-strategy/edge-presentations/adapts-exponential-value-roadmap-a-guide-to-business-value-and-action-2',
+	'/evr/' => '/executive-leadership-strategy/edge-presentations/adapts-exponential-value-roadmap-a-guide-to-business-value-and-action',
 	'/filter-types/expert-presentations/' => '/edge-presentations/',
 	'/finance/risk-management/best-practices/three-principles-to-build-sustainable-it-operations' => '/research-insights/',
 	'/finance/risk-management/case-studies/how-complex-organisations-can-implement-continuous-forecasting' => '/filter-types/case-studies/',
