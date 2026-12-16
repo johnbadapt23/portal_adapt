@@ -501,7 +501,7 @@ function adapt_mcp_update_option_link( $input ) {
 							}
 							$n       = $names[ $k ];
 							$is_link = preg_match( '#^(/|https?://|\#)#', trim( $v ) );
-							if ( null !== $link && $is_link && ( $norm( $v ) === $target || in_array( $n, [ 'link', 'url', 'other_link' ], true ) ) ) {
+							if ( null !== $link && ( $is_link || ( '' === trim( $v ) && in_array( $n, [ 'link', 'url', 'other_link' ], true ) ) ) && ( $norm( $v ) === $target || in_array( $n, [ 'link', 'url', 'other_link' ], true ) ) ) {
 								$new[ $k ] = $link;
 							}
 							if ( null !== $label && ! $is_link && in_array( $n, [ 'text', 'title', 'label', 'link_text', 'name' ], true ) ) {
