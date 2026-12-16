@@ -22,8 +22,12 @@
  *   settings, Imagify, WPForms, ACF field groups, WP Crontrol). The filter at
  *   the bottom hides every ability outside adapt/ (except core site info)
  *   from MCP, so the connector only ever sees this read-only set.
- * - Registered on staging only for now. To enable elsewhere, return true from
- *   the adapt_mcp_abilities_enabled filter.
+ * - Abilities 1 to 6 are registered on staging and production. To switch them
+ *   off on a site, define ADAPT_MCP_DISABLED as true in wp-config.php or return
+ *   false from the adapt_mcp_abilities_enabled filter. Ability 7 stays staging
+ *   only, so production is read-only.
+ * - Nothing is reachable unless the MCP Adapter plugin is active and the user
+ *   signs in; logged-out requests get 401.
  *
  * Requires WordPress 6.9+ (Abilities API). The MCP endpoint itself comes from
  * the MCP Adapter plugin (github.com/WordPress/mcp-adapter).
@@ -34,7 +38,9 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 function adapt_mcp_abilities_enabled() {
-	$enabled = function_exists( 'adapt_is_staging' ) ? adapt_is_staging() : false;
+	// Read-only abilities run on staging and production. Kill switch: define
+	// ADAPT_MCP_DISABLED as true in wp-config.php (or use the filter).
+	$enabled = ! ( defined( 'ADAPT_MCP_DISABLED' ) && ADAPT_MCP_DISABLED );
 	return (bool) apply_filters( 'adapt_mcp_abilities_enabled', $enabled );
 }
 
