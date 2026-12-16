@@ -402,7 +402,7 @@ if (
             <a class="back-button" href="/events/analyst-market-briefings/">Analyst Market Briefings</a>
         <?php } else { ?> 
             <?php
-            $allowed_host = 'researchstaging1.adapt.com.au';
+            $allowed_host = (string) wp_parse_url( home_url(), PHP_URL_HOST ); // was hardcoded to the staging host, so production never used history.back()
             $host = parse_url($_SERVER['HTTP_REFERER'] ?? '', PHP_URL_HOST) ?: '';
             if(substr($host, 0 - strlen($allowed_host)) == $allowed_host) { ?>
                 <script>
