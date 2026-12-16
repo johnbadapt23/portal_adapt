@@ -5771,6 +5771,19 @@ function adapt_audit_internal_target_is_live( $path ) {
 			break;
 		}
 	}
+	if ( ! $live ) {
+		// A listing page: a public taxonomy term archive whose address matches.
+		foreach ( get_taxonomies( [ 'public' => true ] ) as $tax ) {
+			$term = get_term_by( 'slug', $slug, $tax );
+			if ( $term && ! is_wp_error( $term ) ) {
+				$term_link = get_term_link( $term );
+				if ( ! is_wp_error( $term_link ) && strtolower( untrailingslashit( (string) wp_parse_url( $term_link, PHP_URL_PATH ) ) ) === $key ) {
+					$live = true;
+					break;
+				}
+			}
+		}
+	}
 	$cache[ $key ] = $live;
 	return $live;
 }
@@ -5811,14 +5824,17 @@ function adapt_audit_internal_link_matches( $text, $map, $live ) {
 		return $found;
 	}
 	foreach ( array_unique( $m[2] ) as $href ) {
-		if ( ! preg_match( '#^((?:https?:)?//[a-z0-9.-]*adapt\.com\.au)?(/[^?\#]*)(.*)$#i', $href, $parts ) ) {
+		// Also catches links written without https:// (research.adapt.com.au/...),
+		// which browsers treat as a path on the current page.
+		if ( ! preg_match( '#^((?:https?:)?//[a-z0-9.-]*adapt\.com\.au|(?:www\.)?research\.adapt\.com\.au)?(/[^?\#]*)(.*)$#i', $href, $parts ) ) {
 			continue;
 		}
 		$key = strtolower( untrailingslashit( rawurldecode( $parts[2] ) ) );
 		if ( ! isset( $map[ $key ] ) || empty( $live[ $key ] ) ) {
 			continue;
 		}
-		$found[] = [ $href, $parts[1] . $map[ $key ] . $parts[3] ];
+		$prefix  = ( '' !== $parts[1] && false === strpos( $parts[1], '//' ) ) ? 'https://' . $parts[1] : $parts[1];
+		$found[] = [ $href, $prefix . $map[ $key ] . $parts[3] ];
 	}
 	return $found;
 }
