@@ -95,7 +95,8 @@ function adapt_rf_fingerprint( $path, &$cache ) {
  * Whole-presentation fingerprint for PPTX: every part of the file (slides, charts
  * and their data, images, layouts, notes) except the document property parts that
  * SharePoint adds or rewrites (docProps/, customXml/, [Content_Types].xml and the
- * relationship entries pointing at them). Used as a second check, so a PowerPoint
+ * relationship entries pointing at them) and Office's [trash]/ leftovers, which
+ * are never shown. Used as a second check, so a PowerPoint
  * is only swapped when the whole presentation is identical, not just the slides.
  */
 function adapt_rf_full_fingerprint( $path, &$cache ) {
@@ -114,7 +115,7 @@ function adapt_rf_full_fingerprint( $path, &$cache ) {
 		$names = [];
 		for ( $i = 0; $i < $zip->numFiles; $i++ ) {
 			$name = $zip->getNameIndex( $i );
-			if ( '/' === substr( $name, -1 ) || 0 === strpos( $name, 'docProps/' ) || 0 === strpos( $name, 'customXml/' ) || '[Content_Types].xml' === $name ) {
+			if ( '/' === substr( $name, -1 ) || 0 === strpos( $name, 'docProps/' ) || 0 === strpos( $name, 'customXml/' ) || 0 === strpos( $name, '[trash]/' ) || '[Content_Types].xml' === $name ) {
 				continue;
 			}
 			$names[] = $name;
