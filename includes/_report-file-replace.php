@@ -21,7 +21,9 @@
  * - media library attachments (preview_module, slide_preview_module): a media
  *   item is created for the new file and the field points at it.
  * Every change keeps the previous value in _adapt_reportfile_backup, and old
- * files and media items are left in place, so it can be reversed.
+ * files and media items are left in place, so it can be reversed. Afterwards the
+ * tool can write a script (outside the web root, run with sudo) that moves the old
+ * files no article uses any more to /home/devjohn/rap-old/<audience>/<type>/.
  *
  * Remove this tool and rap-incoming once the swap is finished on both sites.
  */
@@ -201,6 +203,77 @@ function adapt_rf_attachment_for( $rel, $post_id ) {
 	return is_wp_error( $id ) ? 0 : (int) $id;
 }
 
+/**
+ * Old files that the swap replaced and that nothing on this site uses any more,
+ * with the folder they belong in (same layout as the R&A Platform Reports folder).
+ */
+function adapt_rf_unused_old_files() {
+	global $wpdb;
+	$uploads = wp_upload_dir();
+	$base    = $uploads['basedir'];
+	$aud_dir = [ 'advantage' => 'Advantage Research Reports', 'transformation-services' => 'Transformation Services Research Reports' ];
+	$types   = [ 'case-studies' => 'Case Studies', 'community-intelligence-reports' => 'Community Intelligence Reports', 'buyer-persona-profiles' => 'CxO Buyer Persona Profiles', 'data-insights' => 'Data & Insights', 'edge-presentations' => 'Edge Presentations', 'market-narratives' => 'Market Narratives', 'market-trend-reports' => 'Market Trend Reports', 'sector-outlooks' => 'Sector Outlooks', 'state-of-the-nation' => 'State of the Nation', 'voice-of-customer' => 'Voice of Customer', 'community-interviews' => 'Community Interviews' ];
+	$old     = [];
+	foreach ( $wpdb->get_col( "SELECT meta_value FROM {$wpdb->postmeta} WHERE meta_key = '_adapt_reportfile_backup'" ) as $raw ) {
+		$b = maybe_unserialize( $raw );
+		if ( ! is_array( $b ) || empty( $b['before'] ) ) {
+			continue;
+		}
+		if ( 'attachment' === ( $b['kind'] ?? '' ) ) {
+			$path = get_attached_file( (int) $b['before'] );
+			$new  = get_attached_file( (int) $b['after'] );
+		} else {
+			$path = adapt_resolve_upload_path_from_url( $b['before'], $uploads );
+			$new  = adapt_resolve_upload_path_from_url( $b['after'], $uploads );
+		}
+		if ( ! $path || ! is_file( $path ) || false === strpos( $path, '/protected-reports/' ) || preg_match( '#/protected-reports/(advantage|transformation-services)/#', $path ) ) {
+			continue;
+		}
+		if ( ! isset( $old[ $path ] ) ) {
+			$old[ $path ] = (string) $new;
+		}
+	}
+	$list = [];
+	foreach ( $old as $path => $new ) {
+		$rel  = ltrim( str_replace( $base, '', $path ), '/' );
+		$name = basename( $path );
+		// Still used by an address field anywhere (any status)?
+		$used = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE p.post_type NOT IN ('revision') AND pm.meta_key NOT LIKE %s AND pm.meta_value LIKE %s", $wpdb->esc_like( '_' ) . '%', '%' . $wpdb->esc_like( '/protected-reports/' . $name ) ) );
+		if ( ! $used ) {
+			// Still used through a media item that a field points at?
+			$att_ids = $wpdb->get_col( $wpdb->prepare( "SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = '_wp_attached_file' AND meta_value = %s", $rel ) );
+			foreach ( $att_ids as $aid ) {
+				$used += (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE p.post_type NOT IN ('revision','attachment') AND pm.meta_key NOT LIKE %s AND pm.meta_value = %s", $wpdb->esc_like( '_' ) . '%', (string) $aid ) );
+			}
+		}
+		if ( $used ) {
+			continue;
+		}
+		$parts  = explode( '_', basename( (string) $new ) );
+		$aud    = basename( dirname( (string) $new ) );
+		$folder = ( $aud_dir[ $aud ] ?? 'Other' ) . '/' . ( $types[ $parts[1] ?? '' ] ?? 'Other' );
+		$list[] = [ 'path' => $path, 'folder' => $folder ];
+	}
+	return $list;
+}
+
+/**
+ * Write a script (outside the web root) that moves the unused old files to
+ * /home/devjohn/rap-old/<audience>/<type>/. It has to be run with sudo.
+ */
+function adapt_rf_write_move_script( $list ) {
+	$dest = '/home/devjohn/rap-old';
+	$out  = [ '#!/bin/bash', '# Moves old report files that no article uses any more out of the site.', '# Generated ' . current_time( 'mysql' ) . ' from ' . home_url() . '. Run with: sudo bash <this file>', 'moved=0; missing=0' ];
+	foreach ( $list as $f ) {
+		$dir   = $dest . '/' . $f['folder'];
+		$out[] = 'mkdir -p ' . escapeshellarg( $dir ) . ' && if [ -f ' . escapeshellarg( $f['path'] ) . ' ]; then mv -n ' . escapeshellarg( $f['path'] ) . ' ' . escapeshellarg( $dir . '/' ) . ' && moved=$((moved+1)); else missing=$((missing+1)); fi';
+	}
+	$out[] = 'chown -R devjohn:devjohn ' . escapeshellarg( $dest );
+	$out[] = 'echo "Moved $moved file(s); $missing already gone. Destination: ' . $dest . '"';
+	$file  = trailingslashit( dirname( untrailingslashit( ABSPATH ) ) ) . 'rap-move-old-files.sh';
+	return false !== file_put_contents( $file, implode( "\n", $out ) . "\n" ) ? $file : '';
+}
+
 function adapt_report_files_page() {
 	if ( ! current_user_can( 'manage_options' ) ) {
 		return;
@@ -275,6 +348,21 @@ function adapt_report_files_page() {
 		echo '<p><label><input type="checkbox" name="adapt_rf_confirm" value="1"> I understand this changes ' . (int) $counts['ready'] . ' report file field(s) on THIS site. Previous values are kept so it can be reversed.</label></p>';
 		submit_button( 'Update fields' );
 		echo '</form>';
+	}
+	// Old files: list those nothing uses any more and prepare the move script.
+	if ( ! empty( $counts['done'] ) ) {
+		$unused = adapt_rf_unused_old_files();
+		echo '<h2>Old files no longer used</h2><p>' . count( $unused ) . ' old file(s) replaced by the swap are no longer used by any article. Old files that are still used stay where they are.</p>';
+		if ( isset( $_POST['adapt_rf_script_nonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_rf_script_nonce'] ) ), 'adapt_rf_script' ) ) {
+			$script = adapt_rf_write_move_script( $unused );
+			echo $script ? '<div class="notice notice-success"><p>Move script written. Run it in the server console: <code>sudo bash ' . esc_html( $script ) . '</code></p></div>' : '<div class="notice notice-error"><p>Could not write the move script.</p></div>';
+		}
+		if ( $unused ) {
+			echo '<form method="post">';
+			wp_nonce_field( 'adapt_rf_script', 'adapt_rf_script_nonce' );
+			submit_button( 'Prepare move script (to /home/devjohn/rap-old)', 'secondary' );
+			echo '</form>';
+		}
 	}
 	usort( $plan, function ( $a, $b ) {
 		return strcmp( $a['status'], $b['status'] ) ?: $a['post_id'] - $b['post_id'];
