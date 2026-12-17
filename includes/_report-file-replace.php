@@ -182,7 +182,8 @@ function adapt_rf_plan() {
  * Which copy of a report an article gets, as "<audience>/<file name>":
  * 1. the copy whose content type (second part of the file name) matches the
  *    article's content type, so Data & Insights and Market Narratives twins of
- *    the same report each keep their own file name;
+ *    the same report each keep their own file name; if the article is tagged with
+ *    both, the content type in its address decides;
  * 2. then the copy for the article's membership (Transformation Services or Advantage);
  * 3. otherwise the first copy.
  */
@@ -197,6 +198,22 @@ function adapt_rf_pick_copy( $copies, $post_id ) {
 		$t     = $type_map[ $t ] ?? $t;
 		if ( in_array( $t, $types, true ) ) {
 			$by_type[ $aud ] = $name;
+		}
+	}
+	if ( count( $by_type ) > 1 ) {
+		// Tagged with more than one content type: use the one in the article's address
+		// (for example /security-risk/data-insights/...).
+		$path    = '/' . trim( (string) wp_parse_url( get_permalink( $post_id ), PHP_URL_PATH ), '/' ) . '/';
+		$in_path = [];
+		foreach ( $by_type as $aud => $name ) {
+			$parts = explode( '_', $name );
+			$t     = $type_map[ $parts[1] ?? '' ] ?? ( $parts[1] ?? '' );
+			if ( false !== strpos( $path, '/' . $t . '/' ) ) {
+				$in_path[ $aud ] = $name;
+			}
+		}
+		if ( $in_path ) {
+			$by_type = $in_path;
 		}
 	}
 	$pool = $by_type ? $by_type : $copies;
