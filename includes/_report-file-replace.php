@@ -29,6 +29,10 @@
  * tool can write a script (outside the web root, run with sudo) that moves the old
  * files no article uses any more to /home/devjohn/rap-old/<audience>/<type>/.
  *
+ * Undo: the "Undo the swap" button puts every changed field back to its original
+ * value. If the old files were moved out with the move script, run the matching
+ * rap-restore-old-files.sh first (the page says so).
+ *
  * Remove this tool and rap-incoming once the swap is finished on both sites.
  */
 
@@ -325,8 +329,74 @@ function adapt_rf_write_move_script( $list ) {
 	}
 	$out[] = 'chown -R devjohn:devjohn ' . escapeshellarg( $dest );
 	$out[] = 'echo "Moved $moved file(s); $missing already gone. Destination: ' . $dest . '"';
-	$file  = trailingslashit( dirname( untrailingslashit( ABSPATH ) ) ) . 'rap-move-old-files.sh';
+	$app   = trailingslashit( dirname( untrailingslashit( ABSPATH ) ) );
+	$file  = $app . 'rap-move-old-files.sh';
 	return false !== file_put_contents( $file, implode( "\n", $out ) . "\n" ) ? $file : '';
+}
+
+/**
+ * Write a script (outside the web root, run with sudo) that moves the given old
+ * files back from /home/devjohn/rap-old to their original place on the site. Each
+ * file is found by name, so it works however the files were moved out.
+ */
+function adapt_rf_write_restore_script( $paths ) {
+	$src = '/home/devjohn/rap-old';
+	$out = [ '#!/bin/bash', '# Moves old report files back from ' . $src . ' to where they were on the site.', '# Generated ' . current_time( 'mysql' ) . ' from ' . home_url() . '. Run with: sudo bash <this file>', 'back=0; missing=0' ];
+	foreach ( array_unique( $paths ) as $path ) {
+		$out[] = 'f=$(find ' . escapeshellarg( $src ) . ' -type f -name ' . escapeshellarg( basename( $path ) ) . ' | head -n 1); if [ -n "$f" ] && [ ! -e ' . escapeshellarg( $path ) . ' ]; then mkdir -p ' . escapeshellarg( dirname( $path ) ) . ' && mv -n "$f" ' . escapeshellarg( $path ) . ' && chown serverpilot:serverpilot ' . escapeshellarg( $path ) . ' && back=$((back+1)); else missing=$((missing+1)); fi';
+	}
+	$out[] = 'echo "Moved back $back file(s); $missing not found or already in place."';
+	$file  = trailingslashit( dirname( untrailingslashit( ABSPATH ) ) ) . 'rap-restore-old-files.sh';
+	return false !== file_put_contents( $file, implode( "\n", $out ) . "\n" ) ? $file : '';
+}
+
+/**
+ * Original value of every field the tool changed (the oldest backup per item and
+ * field), with whether the original file is on the site.
+ */
+function adapt_rf_undo_plan() {
+	global $wpdb;
+	$uploads = wp_upload_dir();
+	$rows    = $wpdb->get_results( "SELECT meta_id, post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_key = '_adapt_reportfile_backup' ORDER BY meta_id ASC" );
+	$plan    = [];
+	foreach ( $rows as $r ) {
+		$b = maybe_unserialize( $r->meta_value );
+		if ( ! is_array( $b ) || empty( $b['key'] ) ) {
+			continue;
+		}
+		$k = $r->post_id . '|' . $b['key'];
+		if ( ! isset( $plan[ $k ] ) ) {
+			$path        = 'attachment' === ( $b['kind'] ?? '' ) ? get_attached_file( (int) $b['before'] ) : adapt_resolve_upload_path_from_url( $b['before'], $uploads );
+			$plan[ $k ] = [ 'post_id' => (int) $r->post_id, 'key' => $b['key'], 'before' => $b['before'], 'path' => (string) $path, 'file_ok' => $path && is_file( $path ), 'meta_ids' => [] ];
+		}
+		$plan[ $k ]['meta_ids'][] = (int) $r->meta_id;
+	}
+	return $plan;
+}
+
+/**
+ * Put every changed field back to its original value and clear the backups.
+ */
+function adapt_rf_undo() {
+	global $wpdb;
+	$posts = [];
+	$n     = 0;
+	foreach ( adapt_rf_undo_plan() as $u ) {
+		update_post_meta( $u['post_id'], $u['key'], wp_slash( $u['before'] ) );
+		foreach ( $u['meta_ids'] as $mid ) {
+			$wpdb->delete( $wpdb->postmeta, [ 'meta_id' => $mid ] );
+		}
+		$posts[ $u['post_id'] ] = true;
+		$n++;
+	}
+	foreach ( array_keys( $posts ) as $pid ) {
+		clean_post_cache( $pid );
+		wp_cache_delete( $pid, 'post_meta' );
+		if ( function_exists( 'rocket_clean_post' ) ) {
+			rocket_clean_post( $pid );
+		}
+	}
+	return [ $n, count( $posts ) ];
 }
 
 function adapt_report_files_page() {
@@ -336,6 +406,11 @@ function adapt_report_files_page() {
 	@set_time_limit( 300 );
 	echo '<div class="wrap"><h1>Report files (temporary)</h1>';
 	echo '<p>New files are read from <code>' . esc_html( adapt_rf_incoming_dir() ) . '</code> (subfolders advantage and transformation-services). Matching is by content only: identical PDF, or identical slides for PowerPoint.</p>';
+
+	if ( isset( $_POST['adapt_rf_undo_nonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_rf_undo_nonce'] ) ), 'adapt_rf_undo' ) && ! empty( $_POST['adapt_rf_undo_confirm'] ) ) {
+		list( $n, $items ) = adapt_rf_undo();
+		echo '<div class="notice notice-success"><p><strong>Undone.</strong> ' . (int) $n . ' field(s) in ' . (int) $items . ' item(s) are back on their original files.</p></div>';
+	}
 
 	if ( isset( $_POST['adapt_rf_nonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_rf_nonce'] ) ), 'adapt_rf' ) && ! empty( $_POST['adapt_rf_confirm'] ) ) {
 		$uploads = wp_upload_dir();
@@ -423,6 +498,26 @@ function adapt_report_files_page() {
 		wp_nonce_field( 'adapt_rf_script', 'adapt_rf_script_nonce' );
 		submit_button( 'Prepare move script (to /home/devjohn/rap-old)', 'secondary' );
 		echo '</form>';
+	}
+	// Undo: put every changed field back to its original file.
+	$undo = adapt_rf_undo_plan();
+	if ( $undo ) {
+		$missing = count( array_filter( $undo, function ( $u ) {
+			return ! $u['file_ok'];
+		} ) );
+		echo '<h2>Undo the swap</h2><p>' . count( $undo ) . ' field(s) can be put back to their original files.</p>';
+		if ( $missing ) {
+			$restore = adapt_rf_write_restore_script( wp_list_pluck( array_filter( $undo, function ( $u ) {
+				return ! $u['file_ok'] && $u['path'];
+			} ), 'path' ) );
+			echo '<div class="notice notice-warning inline"><p>' . (int) $missing . ' original file(s) are not on the site (moved to /home/devjohn/rap-old). Move them back first in the server console: <code>sudo bash ' . esc_html( $restore ) . '</code>, then reload this page.</p></div>';
+		} else {
+			echo '<form method="post">';
+			wp_nonce_field( 'adapt_rf_undo', 'adapt_rf_undo_nonce' );
+			echo '<p><label><input type="checkbox" name="adapt_rf_undo_confirm" value="1"> I understand this puts ' . count( $undo ) . ' field(s) on THIS site back to their original files.</label></p>';
+			submit_button( 'Undo the swap', 'delete' );
+			echo '</form>';
+		}
 	}
 	usort( $plan, function ( $a, $b ) {
 		return strcmp( $a['status'], $b['status'] ) ?: $a['post_id'] - $b['post_id'];
