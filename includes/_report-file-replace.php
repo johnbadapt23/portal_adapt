@@ -100,7 +100,7 @@ function adapt_rf_fingerprint( $path, &$cache ) {
  * is only swapped when the whole presentation is identical, not just the slides.
  */
 function adapt_rf_full_fingerprint( $path, &$cache ) {
-	$key = 'full:' . $path;
+	$key = 'full2:' . $path; // bump the prefix whenever the rule below changes, so cached values are recalculated
 	if ( ! is_file( $path ) ) {
 		return '';
 	}
