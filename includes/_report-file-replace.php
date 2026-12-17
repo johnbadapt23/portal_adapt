@@ -92,6 +92,50 @@ function adapt_rf_fingerprint( $path, &$cache ) {
 }
 
 /**
+ * Whole-presentation fingerprint for PPTX: every part of the file (slides, charts
+ * and their data, images, layouts, notes) except the document property parts that
+ * SharePoint adds or rewrites (docProps/, customXml/, [Content_Types].xml and the
+ * relationship entries pointing at them). Used as a second check, so a PowerPoint
+ * is only swapped when the whole presentation is identical, not just the slides.
+ */
+function adapt_rf_full_fingerprint( $path, &$cache ) {
+	$key = 'full:' . $path;
+	if ( ! is_file( $path ) ) {
+		return '';
+	}
+	$size = filesize( $path );
+	$time = filemtime( $path );
+	if ( isset( $cache[ $key ] ) && $cache[ $key ][0] === $size && $cache[ $key ][1] === $time ) {
+		return $cache[ $key ][2];
+	}
+	$fp  = '';
+	$zip = new ZipArchive();
+	if ( class_exists( 'ZipArchive' ) && true === $zip->open( $path ) ) {
+		$names = [];
+		for ( $i = 0; $i < $zip->numFiles; $i++ ) {
+			$name = $zip->getNameIndex( $i );
+			if ( '/' === substr( $name, -1 ) || 0 === strpos( $name, 'docProps/' ) || 0 === strpos( $name, 'customXml/' ) || '[Content_Types].xml' === $name ) {
+				continue;
+			}
+			$names[] = $name;
+		}
+		sort( $names, SORT_STRING );
+		$ctx = hash_init( 'md5' );
+		foreach ( $names as $name ) {
+			$data = (string) $zip->getFromName( $name );
+			if ( '.rels' === substr( $name, -5 ) ) {
+				$data = preg_replace( '#<Relationship\b[^>]*Target="[^"]*(customXml|docProps)[^"]*"[^>]*/>#i', '', $data );
+			}
+			hash_update( $ctx, $name . "\0" . $data . "\0" );
+		}
+		$zip->close();
+		$fp = $names ? 'full:' . hash_final( $ctx ) : '';
+	}
+	$cache[ $key ] = [ $size, $time, $fp ];
+	return $fp;
+}
+
+/**
  * Fingerprint => [ audience => file name ] for the uploaded files.
  */
 function adapt_rf_incoming_index( &$cache ) {
@@ -174,6 +218,13 @@ function adapt_rf_plan() {
 				$target = 'protected-reports/' . adapt_rf_pick_copy( $index[ $fp ], $item['post_id'] );
 				$item['status'] = $rel === $target ? 'done' : ( $swapped ? 'better copy' : 'ready' );
 				$item['new']    = $rel === $target ? '' : $target;
+				// PowerPoint: the whole presentation must be identical, not just the slides.
+				if ( '' !== $item['new'] && 'pptx' === strtolower( pathinfo( $path, PATHINFO_EXTENSION ) ) ) {
+					$src = adapt_rf_incoming_dir() . '/' . substr( $target, strlen( 'protected-reports/' ) );
+					if ( adapt_rf_full_fingerprint( $path, $cache ) !== adapt_rf_full_fingerprint( $src, $cache ) ) {
+						$item['status'] = 'check (slides match, other content differs)';
+					}
+				}
 			}
 		}
 		$plan[] = $item;
