@@ -233,20 +233,30 @@ function adapt_rf_unused_old_files() {
 			$old[ $path ] = (string) $new;
 		}
 	}
+	// Everything that can still point at an old file, fetched once.
+	$addr_values = $wpdb->get_col(
+		"SELECT pm.meta_value FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+		 WHERE p.post_type <> 'revision' AND pm.meta_key NOT LIKE '\\_%' AND pm.meta_value LIKE '%/protected-reports/%'"
+	);
+	$used_names = [];
+	foreach ( $addr_values as $v ) {
+		if ( preg_match_all( '#/protected-reports/([^"\'\s<>?\#]+)#', $v, $m ) ) {
+			foreach ( $m[1] as $n ) {
+				$used_names[ rawurldecode( $n ) ] = true;
+			}
+		}
+	}
+	$used_att_files = array_flip( (array) $wpdb->get_col(
+		"SELECT af.meta_value FROM {$wpdb->postmeta} pm
+		 JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+		 JOIN {$wpdb->postmeta} af ON af.post_id = pm.meta_value AND af.meta_key = '_wp_attached_file'
+		 WHERE p.post_type NOT IN ('revision','attachment') AND pm.meta_key NOT LIKE '\\_%' AND af.meta_value LIKE '%protected-reports/%'"
+	) );
 	$list = [];
 	foreach ( $old as $path => $new ) {
 		$rel  = ltrim( str_replace( $base, '', $path ), '/' );
-		$name = basename( $path );
-		// Still used by an address field anywhere (any status)?
-		$used = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE p.post_type NOT IN ('revision') AND pm.meta_key NOT LIKE %s AND pm.meta_value LIKE %s", $wpdb->esc_like( '_' ) . '%', '%' . $wpdb->esc_like( '/protected-reports/' . $name ) ) );
-		if ( ! $used ) {
-			// Still used through a media item that a field points at?
-			$att_ids = $wpdb->get_col( $wpdb->prepare( "SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = '_wp_attached_file' AND meta_value = %s", $rel ) );
-			foreach ( $att_ids as $aid ) {
-				$used += (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->postmeta} pm JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE p.post_type NOT IN ('revision','attachment') AND pm.meta_key NOT LIKE %s AND pm.meta_value = %s", $wpdb->esc_like( '_' ) . '%', (string) $aid ) );
-			}
-		}
-		if ( $used ) {
+		$name = ltrim( substr( $rel, strlen( 'protected-reports' ) ), '/' );
+		if ( isset( $used_names[ $name ] ) || isset( $used_att_files[ $rel ] ) ) {
 			continue;
 		}
 		$parts  = explode( '_', basename( (string) $new ) );
@@ -351,18 +361,22 @@ function adapt_report_files_page() {
 	}
 	// Old files: list those nothing uses any more and prepare the move script.
 	if ( ! empty( $counts['done'] ) ) {
-		$unused = adapt_rf_unused_old_files();
-		echo '<h2>Old files no longer used</h2><p>' . count( $unused ) . ' old file(s) replaced by the swap are no longer used by any article. Old files that are still used stay where they are.</p>';
+		echo '<h2>Old files no longer used</h2><p>Old files replaced by the swap that no article uses any more can be moved out of the site to /home/devjohn/rap-old (same Advantage and Transformation Services folder layout). Old files that are still used stay where they are.</p>';
 		if ( isset( $_POST['adapt_rf_script_nonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['adapt_rf_script_nonce'] ) ), 'adapt_rf_script' ) ) {
-			$script = adapt_rf_write_move_script( $unused );
-			echo $script ? '<div class="notice notice-success"><p>Move script written. Run it in the server console: <code>sudo bash ' . esc_html( $script ) . '</code></p></div>' : '<div class="notice notice-error"><p>Could not write the move script.</p></div>';
+			$unused = adapt_rf_unused_old_files();
+			$script = $unused ? adapt_rf_write_move_script( $unused ) : '';
+			if ( ! $unused ) {
+				echo '<div class="notice notice-info"><p>No old files to move.</p></div>';
+			} elseif ( $script ) {
+				echo '<div class="notice notice-success"><p>' . count( $unused ) . ' old file(s) listed. Move script written. Run it in the server console: <code>sudo bash ' . esc_html( $script ) . '</code></p></div>';
+			} else {
+				echo '<div class="notice notice-error"><p>Could not write the move script.</p></div>';
+			}
 		}
-		if ( $unused ) {
-			echo '<form method="post">';
-			wp_nonce_field( 'adapt_rf_script', 'adapt_rf_script_nonce' );
-			submit_button( 'Prepare move script (to /home/devjohn/rap-old)', 'secondary' );
-			echo '</form>';
-		}
+		echo '<form method="post">';
+		wp_nonce_field( 'adapt_rf_script', 'adapt_rf_script_nonce' );
+		submit_button( 'Prepare move script (to /home/devjohn/rap-old)', 'secondary' );
+		echo '</form>';
 	}
 	usort( $plan, function ( $a, $b ) {
 		return strcmp( $a['status'], $b['status'] ) ?: $a['post_id'] - $b['post_id'];
