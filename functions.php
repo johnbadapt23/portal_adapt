@@ -15,6 +15,7 @@ require('includes/_restricted-administrator-role.php');
 require('includes/_adapt-mcp-abilities.php');
 require('includes/_kyc-kit-file-gate.php');
 require('includes/_security-hardening.php');
+require('includes/_report-file-replace.php'); // temporary: report file swap from the R&A Platform Reports folder
 
 function cc_mime_types($mimes) {
   $mimes['json'] = 'text/plain';
