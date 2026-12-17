@@ -14,7 +14,11 @@
  * uploads/protected-reports/transformation-services/, so they stay behind the
  * download gate and each audience keeps its own copy under the same name. When
  * the same report is in both folders, the copy is chosen by the article's
- * membership (Transformation Services articles get that copy, others Advantage).
+ * content type first, then membership (Transformation Services or Advantage).
+ *
+ * When the same report is in both folders under different names (for example the
+ * Data & Insights and Market Narratives versions), each article gets the copy for
+ * its own content type; "better copy" rows switch already swapped fields to it.
  *
  * Covers both ways an article holds its file:
  * - address fields (download_link, share, dataset_share): the address is updated;
@@ -155,26 +159,50 @@ function adapt_rf_plan() {
 			'status'  => '',
 			'new'     => '',
 		];
-		if ( preg_match( '#^protected-reports/(' . implode( '|', ADAPT_RF_AUDIENCES ) . ')/#', $rel ) ) {
-			$item['status'] = 'done';
-		} elseif ( ! $path || ! is_file( $path ) ) {
+		$swapped = (bool) preg_match( '#^protected-reports/(' . implode( '|', ADAPT_RF_AUDIENCES ) . ')/#', $rel );
+		if ( ! $path || ! is_file( $path ) ) {
 			$item['status'] = 'current file missing';
 		} else {
 			$fp = adapt_rf_fingerprint( $path, $cache );
 			if ( ! $fp || empty( $index[ $fp ] ) ) {
-				$item['status'] = 'no match';
+				$item['status'] = $swapped ? 'done' : 'no match';
 			} else {
-				$copies = $index[ $fp ];
-				$pref   = has_term( 'ra-portal-transformation-services', 'subscription', $item['post_id'] ) ? 'transformation-services' : 'advantage';
-				$aud    = isset( $copies[ $pref ] ) ? $pref : key( $copies );
-				$item['status'] = 'ready';
-				$item['new']    = 'protected-reports/' . $aud . '/' . $copies[ $aud ];
+				$target = 'protected-reports/' . adapt_rf_pick_copy( $index[ $fp ], $item['post_id'] );
+				$item['status'] = $rel === $target ? 'done' : ( $swapped ? 'better copy' : 'ready' );
+				$item['new']    = $rel === $target ? '' : $target;
 			}
 		}
 		$plan[] = $item;
 	}
 	update_option( 'adapt_rf_fp_cache', $cache, false );
 	return $plan;
+}
+
+/**
+ * Which copy of a report an article gets, as "<audience>/<file name>":
+ * 1. the copy whose content type (second part of the file name) matches the
+ *    article's content type, so Data & Insights and Market Narratives twins of
+ *    the same report each keep their own file name;
+ * 2. then the copy for the article's membership (Transformation Services or Advantage);
+ * 3. otherwise the first copy.
+ */
+function adapt_rf_pick_copy( $copies, $post_id ) {
+	$type_map = [ 'buyer-persona-profiles' => 'cxo-buyer-persona-profiles', 'state-of-the-nation' => 'state-nation' ];
+	$types    = wp_get_post_terms( $post_id, 'filter-types', [ 'fields' => 'slugs' ] );
+	$types    = is_wp_error( $types ) ? [] : $types;
+	$by_type  = [];
+	foreach ( $copies as $aud => $name ) {
+		$parts = explode( '_', $name );
+		$t     = $parts[1] ?? '';
+		$t     = $type_map[ $t ] ?? $t;
+		if ( in_array( $t, $types, true ) ) {
+			$by_type[ $aud ] = $name;
+		}
+	}
+	$pool = $by_type ? $by_type : $copies;
+	$pref = has_term( 'ra-portal-transformation-services', 'subscription', $post_id ) ? 'transformation-services' : 'advantage';
+	$aud  = isset( $pool[ $pref ] ) ? $pref : key( $pool );
+	return $aud . '/' . $pool[ $aud ];
 }
 
 /**
@@ -300,7 +328,7 @@ function adapt_report_files_page() {
 		$posts   = [];
 		$left    = 0;
 		foreach ( adapt_rf_plan() as $item ) {
-			if ( 'ready' !== $item['status'] ) {
+			if ( ! in_array( $item['status'], [ 'ready', 'better copy' ], true ) ) {
 				continue;
 			}
 			if ( time() - $start > 200 ) {
@@ -352,10 +380,11 @@ function adapt_report_files_page() {
 		echo esc_html( ucfirst( $k ) ) . ': ' . (int) $v . '. ';
 	}
 	echo '</p>';
-	if ( ! empty( $counts['ready'] ) ) {
+	$todo = (int) ( $counts['ready'] ?? 0 ) + (int) ( $counts['better copy'] ?? 0 );
+	if ( $todo ) {
 		echo '<form method="post">';
 		wp_nonce_field( 'adapt_rf', 'adapt_rf_nonce' );
-		echo '<p><label><input type="checkbox" name="adapt_rf_confirm" value="1"> I understand this changes ' . (int) $counts['ready'] . ' report file field(s) on THIS site. Previous values are kept so it can be reversed.</label></p>';
+		echo '<p><label><input type="checkbox" name="adapt_rf_confirm" value="1"> I understand this changes ' . $todo . ' report file field(s) on THIS site. Previous values are kept so it can be reversed.</label></p>';
 		submit_button( 'Update fields' );
 		echo '</form>';
 	}
