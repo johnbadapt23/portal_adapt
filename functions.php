@@ -3566,30 +3566,36 @@ function adapt_resolve_post_id_from_current_file_path( $file_path ) {
         return absint( $post_id );
     }
 
-    // Path 2/3: resolve the attachment ID from its current (relocated)
-    // _wp_attached_file path, then find which post's repeater references
-    // that attachment ID.
-    $relative = 'protected-reports/' . $basename;
-    $attachment_id = $wpdb->get_var(
+    // Path 2/3: resolve the attachment(s) from their current _wp_attached_file
+    // path, then find which post's repeater references one of them. Files
+    // can sit directly in protected-reports or in one of its subfolders
+    // (advantage/, transformation-services/ since the December 2026 rename),
+    // and two subfolders can hold a file of the same name, so match on the
+    // filename anywhere under protected-reports and check every hit.
+    $attachment_ids = $wpdb->get_col(
         $wpdb->prepare(
             "SELECT post_id FROM {$wpdb->postmeta}
              WHERE meta_key = '_wp_attached_file' AND meta_value LIKE %s
-             LIMIT 1",
-            '%' . $wpdb->esc_like( $relative )
+             AND ( meta_value = %s OR meta_value LIKE %s )",
+            $wpdb->esc_like( 'protected-reports/' ) . '%',
+            'protected-reports/' . $basename,
+            '%' . $wpdb->esc_like( '/' . $basename )
         )
     );
-    if ( ! $attachment_id ) {
+    $attachment_ids = array_values( array_filter( array_map( 'absint', $attachment_ids ) ) );
+    if ( ! $attachment_ids ) {
         return 0;
     }
 
+    $in      = implode( ',', $attachment_ids );
     $post_id = $wpdb->get_var(
         $wpdb->prepare(
             "SELECT post_id FROM {$wpdb->postmeta}
-             WHERE ( meta_key LIKE %s OR meta_key LIKE %s ) AND meta_value = %s
+             WHERE ( meta_key LIKE %s OR meta_key LIKE %s ) AND meta_value IN ( {$in} )
+             ORDER BY post_id DESC
              LIMIT 1",
             $wpdb->esc_like( 'slide_preview_module_' ) . '%' . $wpdb->esc_like( '_download' ),
-            $wpdb->esc_like( 'preview_module_' ) . '%' . $wpdb->esc_like( '_download' ),
-            $attachment_id
+            $wpdb->esc_like( 'preview_module_' ) . '%' . $wpdb->esc_like( '_download' )
         )
     );
 
