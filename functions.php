@@ -3463,6 +3463,87 @@ function adapt_relocate_gated_downloads( $post_id ) {
  * today either (see adapt_relocate_gated_downloads()'s own comment on them).
  */
 function adapt_resolve_post_id_from_gated_file_path( $file_path ) {
+    $post_id = adapt_resolve_post_id_from_current_file_path( $file_path );
+    if ( $post_id && get_post_status( $post_id ) === 'publish' ) {
+        return $post_id;
+    }
+
+    // Not a current file. It may be a report's filename from before the
+    // December 2026 rename (CustomGPT still cites those), so look it up in
+    // the old-name map. Where one old file served several articles, prefer
+    // one this visitor can open, so they get the report rather than a
+    // refusal for a sibling article.
+    $basename   = basename( wp_parse_url( $file_path, PHP_URL_PATH ) ?: $file_path );
+    $candidates = adapt_old_report_file_post_ids( $basename );
+    $published  = array_values( array_filter( $candidates, function ( $id ) {
+        return get_post_status( $id ) === 'publish';
+    } ) );
+    foreach ( $published as $id ) {
+        if ( is_user_logged_in() && adapt_user_can_download_quick( $id ) ) {
+            return $id;
+        }
+    }
+    if ( $published ) {
+        return $published[0];
+    }
+
+    return $post_id;
+}
+
+/**
+ * Old report filename -> post IDs, for reports whose file was swapped for a
+ * renamed copy by the Report Files tool (December 2026). Built from the
+ * _adapt_reportfile_backup values that tool keeps on each post: an address
+ * field's backup holds the old URL, and an attachment field's backup holds
+ * the old media item, whose _wp_attached_file still names the old file
+ * (even after the old files are moved off the site).
+ *
+ * Stored in a non-autoloaded option and rebuilt only when the number of
+ * backups changes. Rebuilds merge into the stored map, so an old name keeps
+ * resolving even if backups are later removed by an undo.
+ */
+function adapt_old_report_file_post_ids( $basename ) {
+    global $wpdb;
+
+    $key = strtolower( rawurldecode( (string) $basename ) );
+    if ( '' === $key ) {
+        return [];
+    }
+
+    $stored = get_option( 'adapt_old_report_file_map', [] );
+    $stored = is_array( $stored ) ? $stored : [];
+    $map    = isset( $stored['map'] ) && is_array( $stored['map'] ) ? $stored['map'] : [];
+    $count  = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->postmeta} WHERE meta_key = '_adapt_reportfile_backup'" );
+
+    if ( ! isset( $stored['count'] ) || (int) $stored['count'] !== $count ) {
+        $rows = $wpdb->get_results( "SELECT post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_key = '_adapt_reportfile_backup'" );
+        foreach ( $rows as $row ) {
+            $b = maybe_unserialize( $row->meta_value );
+            if ( ! is_array( $b ) || empty( $b['before'] ) ) {
+                continue;
+            }
+            $old = '';
+            if ( 'attachment' === ( $b['kind'] ?? '' ) ) {
+                $old = (string) get_post_meta( absint( $b['before'] ), '_wp_attached_file', true );
+            } else {
+                $old = (string) ( wp_parse_url( $b['before'], PHP_URL_PATH ) ?: $b['before'] );
+            }
+            $name = strtolower( rawurldecode( basename( $old ) ) );
+            if ( '' === $name ) {
+                continue;
+            }
+            $map[ $name ] = array_values( array_unique( array_merge( $map[ $name ] ?? [], [ (int) $row->post_id ] ) ) );
+        }
+        update_option( 'adapt_old_report_file_map', [ 'count' => $count, 'map' => $map ], false );
+    }
+
+    return isset( $map[ $key ] ) ? array_map( 'absint', $map[ $key ] ) : [];
+}
+
+/**
+ * Looks a gated file up by its current filename only (the original lookup).
+ */
+function adapt_resolve_post_id_from_current_file_path( $file_path ) {
     global $wpdb;
 
     $basename = basename( wp_parse_url( $file_path, PHP_URL_PATH ) ?: $file_path );
@@ -3485,30 +3566,36 @@ function adapt_resolve_post_id_from_gated_file_path( $file_path ) {
         return absint( $post_id );
     }
 
-    // Path 2/3: resolve the attachment ID from its current (relocated)
-    // _wp_attached_file path, then find which post's repeater references
-    // that attachment ID.
-    $relative = 'protected-reports/' . $basename;
-    $attachment_id = $wpdb->get_var(
+    // Path 2/3: resolve the attachment(s) from their current _wp_attached_file
+    // path, then find which post's repeater references one of them. Files
+    // can sit directly in protected-reports or in one of its subfolders
+    // (advantage/, transformation-services/ since the December 2026 rename),
+    // and two subfolders can hold a file of the same name, so match on the
+    // filename anywhere under protected-reports and check every hit.
+    $attachment_ids = $wpdb->get_col(
         $wpdb->prepare(
             "SELECT post_id FROM {$wpdb->postmeta}
              WHERE meta_key = '_wp_attached_file' AND meta_value LIKE %s
-             LIMIT 1",
-            '%' . $wpdb->esc_like( $relative )
+             AND ( meta_value = %s OR meta_value LIKE %s )",
+            $wpdb->esc_like( 'protected-reports/' ) . '%',
+            'protected-reports/' . $basename,
+            '%' . $wpdb->esc_like( '/' . $basename )
         )
     );
-    if ( ! $attachment_id ) {
+    $attachment_ids = array_values( array_filter( array_map( 'absint', $attachment_ids ) ) );
+    if ( ! $attachment_ids ) {
         return 0;
     }
 
+    $in      = implode( ',', $attachment_ids );
     $post_id = $wpdb->get_var(
         $wpdb->prepare(
             "SELECT post_id FROM {$wpdb->postmeta}
-             WHERE ( meta_key LIKE %s OR meta_key LIKE %s ) AND meta_value = %s
+             WHERE ( meta_key LIKE %s OR meta_key LIKE %s ) AND meta_value IN ( {$in} )
+             ORDER BY post_id DESC
              LIMIT 1",
             $wpdb->esc_like( 'slide_preview_module_' ) . '%' . $wpdb->esc_like( '_download' ),
-            $wpdb->esc_like( 'preview_module_' ) . '%' . $wpdb->esc_like( '_download' ),
-            $attachment_id
+            $wpdb->esc_like( 'preview_module_' ) . '%' . $wpdb->esc_like( '_download' )
         )
     );
 
